@@ -29,6 +29,7 @@ embassy-time = { version = "0.5", features = ["generic-queue-8"] }
 anyhow = "1.0.104"
 # Compression is disabled: LZ4/Zstd are not needed on the microcontroller.
 mcap = { version = "0.26.0", default-features = false }
+embedded-svc = { version = "0.29", default-features = false, features = ["alloc"] }
 
 [build-dependencies]
 embuild = "0.33.5"

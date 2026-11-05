@@ -5,26 +5,30 @@ use std::cell::RefCell;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 use esp_idf_svc::hal::units::*;
 use esp_idf_svc::log::EspLogger;
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use log::{error, info, warn};
 
 mod ads1115;
 mod mcap;
 mod mpu6050;
 mod sdcard;
+mod web;
 
 use ads1115::{Ads1115, DataRate, PgaGain, ADS1115_I2C_ADDR_GND};
 use mcap::{McapRecorder, SyncFile};
 use mpu6050::{AccelScale, DlpfConfig, GyroScale, Mpu6050, MPU6050_I2C_ADDR_DEFAULT};
 use sdcard::SdCard;
+use web::{init_wifi_ap, start_web_server, AuthStore, RecordControl};
 
 /// 采样与系统时序配置
 pub const SAMPLE_RATE_HZ: u32 = 100; // 100 Hz 高频硬实时采样
@@ -334,45 +338,102 @@ fn sampler_task(
 }
 
 /// 消费与落盘线程函数 (Core 1, 普通优先级 5)
-/// 负责 Protobuf 二进制序列化、分段写入当前会话文件夹、定期物理落盘与 Footer 安全封口
+/// 支持通过 Web 网页端随时开始录制、自动切卷、停止录制并安全写入 Footer
 fn logger_task(
     rx: Receiver<SensorFrame>,
-    session_dir: Option<String>,
+    record_ctrl: Arc<Mutex<RecordControl>>,
+    has_sd_card: bool,
 ) {
-    info!("[Core 1 / Logger] Started Protobuf recording thread (Zero-JSON, Serial Stream OFF)");
+    info!("[Core 1 / Logger] Started Protobuf recording thread (Standby by default)");
 
     let mut processed_frames = 0u64;
     let mut encode_buf = [0u8; 96];
+    let mut active_session_dir: Option<String> = None;
+    let mut mcap_recorder: Option<(McapRecorder<SyncFile>, u16, String)> = None;
     let mut part_index = 0u32;
-
-    // 初始打开第 0 个切片文件 (part_0000.mcap)
-    let mut mcap_recorder = if let Some(ref dir) = session_dir {
-        create_segment_file(dir, part_index)
-    } else {
-        None
-    };
+    let mut session_frame_count = 0u64;
 
     while let Ok(frame) = rx.recv() {
         processed_frames += 1;
 
-        // 1. 纯二进制 Protobuf 编码 (耗时 < 1 微秒，极速高效)
-        let encoded_len = frame.encode_protobuf(&mut encode_buf);
+        // 1. 检查来自 Web 网页端的控制指令 (开始/停止)
+        {
+            let mut ctrl = record_ctrl.lock().unwrap();
 
-        // 2. 写入当前切片 MCAP 文件流 (纯二进制 payload)
+            // Web 请求启动新会话录制
+            if ctrl.request == Some(true) {
+                if has_sd_card && mcap_recorder.is_none() {
+                    if let Some(dir) = create_session_directory("/sdcard") {
+                        part_index = 0;
+                        session_frame_count = 0;
+                        mcap_recorder = create_segment_file(&dir, part_index);
+                        ctrl.current_session = dir.split('/').last().unwrap_or("").to_string();
+                        ctrl.current_part = part_index;
+                        ctrl.is_recording = true;
+                        active_session_dir = Some(dir);
+                        info!("Session started via Web: {}", ctrl.current_session);
+                    } else {
+                        warn!("Cannot start session: failed to create session directory");
+                    }
+                }
+                ctrl.request = None;
+            }
+            // Web 请求停止当前会话录制
+            else if ctrl.request == Some(false) {
+                if let Some((mut rec, _, path)) = mcap_recorder.take() {
+                    info!("Web requested stop: finalizing {} (writing footer)...", path);
+                    if let Err(e) = rec.finish() {
+                        error!("Failed to write MCAP footer: {:#}", e);
+                    } else {
+                        info!("Session finalized successfully with Footer.");
+                    }
+                }
+                ctrl.is_recording = false;
+                ctrl.request = None;
+                active_session_dir = None;
+            }
+
+            // 更新帧数和切片信息供 Web 端状态轮询
+            if ctrl.is_recording {
+                ctrl.frames_recorded = session_frame_count;
+                ctrl.current_part = part_index;
+            }
+        }
+
+        // 2. 如果正在录制，将数据帧编码为 Protobuf 并写入 SD 卡
         if let Some((ref mut rec, ch_id, _)) = mcap_recorder {
+            session_frame_count += 1;
+            let encoded_len = frame.encode_protobuf(&mut encode_buf);
+
             if let Err(e) = rec.write_message(ch_id, frame.timestamp_ns, &encode_buf[..encoded_len]) {
                 error!("MCAP write error: {:#}", e);
-            } else if frame.seq % LOG_INTERVAL_FRAMES == 0 {
+            } else if session_frame_count % LOG_INTERVAL_FRAMES == 0 {
                 // 每秒强制执行一次 flush (内含 SyncFile::sync_all)，
                 // 确保 FATFS 簇表和文件大小立即物理落盘，拒绝 0 字节！
                 let _ = rec.flush();
+            }
+
+            // 自动分段保护：录满 6000 帧 (1分钟) 自动封口写入 Footer 并开启下一段顺序切片
+            if session_frame_count > 0 && session_frame_count % SEGMENT_FRAMES == 0 {
+                if let Some((mut old_rec, _, old_path)) = mcap_recorder.take() {
+                    info!("Segment finished, finalizing {} (writing footer)...", old_path);
+                    let _ = old_rec.finish();
+                    info!("Segment {} completed with Footer.", old_path);
+
+                    if let Some(ref dir) = active_session_dir {
+                        part_index += 1;
+                        mcap_recorder = create_segment_file(dir, part_index);
+                    }
+                }
             }
         }
 
         // 3. 仅每 1 秒 (100 帧) 在终端打印一次纯状态摘要 (完全关闭高频串口流)
         if frame.seq % LOG_INTERVAL_FRAMES == 0 {
+            let is_rec = mcap_recorder.is_some();
             info!(
-                "[100Hz Active] Seq:{:06} | R:{:+.1}° P:{:+.1}° | D1:{:5.1}mm D2:{:5.1}mm | {:.1}°C",
+                "[100Hz {}] Seq:{:06} | R:{:+.1}° P:{:+.1}° | D1:{:5.1}mm D2:{:5.1}mm | {:.1}°C",
+                if is_rec { "REC" } else { "IDLE" },
                 frame.seq,
                 frame.roll,
                 frame.pitch,
@@ -381,43 +442,13 @@ fn logger_task(
                 frame.temp_c
             );
         }
-
-        // 4. 自动分段保护：每 1 分钟 (6000 帧) 自动封口写入 Footer 并开启下一个顺序切片
-        if frame.seq > 0 && frame.seq % SEGMENT_FRAMES == 0 {
-            if let Some((mut old_rec, _, old_path)) = mcap_recorder.take() {
-                info!("Segment finished, finalizing {} (writing footer)...", old_path);
-                let _ = old_rec.finish();
-                info!("Segment {} completed with Footer.", old_path);
-
-                if let Some(ref dir) = session_dir {
-                    part_index += 1;
-                    mcap_recorder = create_segment_file(dir, part_index);
-                }
-            }
-        }
     }
 
-    // 5. 退出循环后的安全清理：将当前最后一个切片段的 Footer 和 Summary 完整写入
-    info!("[Core 1 / Logger] Telemetry queue emptied. Finalizing active segment...");
+    // 4. 退出程序时的最终安全收尾：将当前切片的 Footer 完整写入
     if let Some((mut rec, _, path)) = mcap_recorder.take() {
-        match rec.finish() {
-            Ok(_) => {
-                info!("Last segment {} finalized successfully with Footer.", path);
-            }
-            Err(e) => {
-                error!("Failed to write MCAP footer for {}: {:#}", path, e);
-            }
-        }
-    }
-
-    if let Some(ref dir) = session_dir {
-        info!("==================================================");
-        info!("Recording session completed cleanly!");
-        info!("Session Directory : {}", dir);
-        info!("Total Segments    : {} (all parts finalized with Footer)", part_index + 1);
-        info!("PlotJuggler Tip   : Open all part_*.mcap together in PlotJuggler to view as one continuous stream!");
-        info!("Safe to remove SD card.");
-        info!("==================================================");
+        info!("Shutting down, finalizing active segment {}...", path);
+        let _ = rec.finish();
+        info!("Segment {} finalized with Footer.", path);
     }
 
     info!("[Core 1 / Logger] Total frames processed: {}", processed_frames);
@@ -436,6 +467,44 @@ fn main() -> anyhow::Result<()> {
     info!("==================================================");
 
     let peripherals = Peripherals::take()?;
+
+    // ==========================================
+    // 0. 初始化系统事件循环、NVS 与 WiFi Web 服务器
+    // ==========================================
+    let sys_loop = EspSystemEventLoop::take()?;
+    let nvs_partition = EspDefaultNvsPartition::take()?;
+
+    // 检查并初始化用户凭据存储 (NVS 空间)
+    let auth_store = AuthStore::new(nvs_partition.clone())?;
+    let initial_password = auth_store.get_password();
+    let auth_shared = Arc::new(Mutex::new(auth_store));
+
+    // 启动 WiFi SoftAP (初次无密码开放模式，用户在 Web 注册密码后自动更新为 WPA2)
+    let wifi = match init_wifi_ap(
+        peripherals.modem,
+        sys_loop,
+        nvs_partition,
+        initial_password.as_deref(),
+    ) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            warn!("Failed to start WiFi SoftAP: {:#}", e);
+            None
+        }
+    };
+    let wifi_shared = Arc::new(Mutex::new(wifi));
+
+    // 录制状态控制器 (在 Web 端与后台落盘线程之间共享)
+    let record_ctrl = Arc::new(Mutex::new(RecordControl::default()));
+
+    // 启动嵌入式 Web 文件服务器 (监听 80 端口，提供注册、多语言切换、启停控制和 SD 卡切片下载)
+    let _web_server = match start_web_server(auth_shared, wifi_shared, record_ctrl.clone()) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            warn!("Failed to start Web server: {:#}", e);
+            None
+        }
+    };
 
     // ==========================================
     // 1. 初始化硬件外设 (I2C 总线与引脚)
@@ -486,11 +555,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let session_dir = if _mount.is_some() {
-        create_session_directory("/sdcard")
-    } else {
-        None
-    };
+    let has_sd_card = _mount.is_some();
 
     // ==========================================
     // 3. 建立“生产者-消费者”多线程解耦架构
@@ -528,8 +593,9 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     consumer_cfg.set()?;
+    let logger_record_ctrl = record_ctrl.clone();
     let logger_handle = std::thread::spawn(move || {
-        logger_task(rx, session_dir);
+        logger_task(rx, logger_record_ctrl, has_sd_card);
     });
 
     // 启动 Core 0: 高优先级采样线程 (拥有 I2C 总线并完成传感器硬实时采样，分配 10KB 栈)
