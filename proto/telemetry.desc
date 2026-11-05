@@ -1,0 +1,20 @@
+
+ä
+telemetry.proto	telemetry"½
+SensorReading
+seq (Rseq!
+timestamp_ns (RtimestampNs
+t_ms (RtMs
+ax (Rax
+ay (Ray
+az (Raz
+gx (Rgx
+gy (Rgy
+gz	 (Rgz
+temp
+ (Rtemp
+roll (Rroll
+pitch (Rpitch
+yaw (Ryaw
+disp1_mm (Rdisp1Mm
+disp2_mm (Rdisp2Mmbproto3

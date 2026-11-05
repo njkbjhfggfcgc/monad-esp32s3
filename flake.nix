@@ -41,6 +41,7 @@
             python3
             python3Packages.pip
             python3Packages.virtualenv
+            python3Packages.pyserial
             libudev-zero
             ldproxy
 

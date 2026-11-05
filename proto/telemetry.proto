@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package telemetry;
+
+message SensorReading {
+  uint64 seq = 1;
+  uint64 timestamp_ns = 2;
+  uint64 t_ms = 3;
+  float ax = 4;
+  float ay = 5;
+  float az = 6;
+  float gx = 7;
+  float gy = 8;
+  float gz = 9;
+  float temp = 10;
+  float roll = 11;
+  float pitch = 12;
+  float yaw = 13;
+  float disp1_mm = 14;
+  float disp2_mm = 15;
+}
