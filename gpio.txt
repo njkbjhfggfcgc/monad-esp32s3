@@ -1,0 +1,6 @@
+主控板端 (ESP32-S3-CAM)	目标外设	外设引脚	功能定义说明
+3V3	MPU6050 / ADS1115	VCC / VDD	系统 3.3V 直流供电（并联）
+GND	MPU6050 / ADS1115	GND	公共系统接地端（并联）
+GPIO1	MPU6050 / ADS1115	SCL	I2C 总线时钟同步线（总线并联）
+GPIO14	MPU6050 / ADS1115	SDA	I2C 总线双向数据线（总线并联）
+GPIO46 (可选)	ADS1115	ALRT	转换就绪/阈值报警中断引脚（不接则悬空）
