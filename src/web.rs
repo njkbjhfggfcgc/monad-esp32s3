@@ -2,8 +2,9 @@
 
 use std::fs::File;
 use std::io::Read as IoRead;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use embedded_svc::http::server::Request;
@@ -19,6 +20,19 @@ use log::{info, warn};
 
 pub const DEFAULT_USERNAME: &str = "user";
 pub const AP_SSID: &str = "Monad-ESP32S3";
+
+/// 户外移动采集低功耗配置
+pub const WIFI_TIMEOUT_SECS: u64 = 60; // 无 Web 操作 60 秒 (1分钟) 自动关闭 WiFi AP 射频
+pub const WIFI_START_ON_BOOT: bool = true; // 开机默认启动 WiFi AP (60秒倒计时)
+
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+
+/// 获取单调递增的秒级时间戳 (安全无时钟回拨)
+#[inline]
+pub fn monotonic_secs() -> u32 {
+    let start = START_TIME.get_or_init(Instant::now);
+    start.elapsed().as_secs() as u32
+}
 
 /// 录制控制与状态同步
 #[derive(Debug, Clone)]
@@ -174,36 +188,77 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 初始化 WiFi SoftAP (若未注册则开放无密码，若已注册则启用 WPA2 密码)
-pub fn init_wifi_ap(
-    modem: Modem<'static>,
-    sys_loop: EspSystemEventLoop,
-    nvs_partition: EspDefaultNvsPartition,
-    initial_password: Option<&str>,
-) -> Result<BlockingWifi<EspWifi<'static>>> {
-    info!("Initializing WiFi SoftAP (SSID: '{}')...", AP_SSID);
-
-    let mut wifi = BlockingWifi::wrap(
-        EspWifi::new(modem, sys_loop.clone(), Some(nvs_partition))?,
-        sys_loop,
-    )?;
-
-    configure_ap(&mut wifi, initial_password)?;
-
-    wifi.start()?;
-    wifi.wait_netif_up()?;
-
-    if let Some(pwd) = initial_password {
-        info!("WiFi AP active with WPA2 password '{}'", pwd);
-    } else {
-        info!("WiFi AP active with OPEN mode (no password, registration required on web)");
-    }
-    info!("Connect to WiFi '{}' and open http://192.168.71.1 (or http://192.168.4.1)", AP_SSID);
-
-    Ok(wifi)
+/// Web 活动跟踪与自动休眠控制器
+#[derive(Clone)]
+pub struct ActivityTracker {
+    last_activity_secs: Arc<AtomicU32>,
+    shutdown_requested: Arc<AtomicBool>,
+    reconfig_password: Arc<Mutex<Option<String>>>,
 }
 
-fn configure_ap(
+impl ActivityTracker {
+    pub fn new() -> Self {
+        Self {
+            last_activity_secs: Arc::new(AtomicU32::new(monotonic_secs())),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            reconfig_password: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 收到任何 HTTP 请求时刷新活跃时间
+    #[inline]
+    pub fn touch(&self) {
+        self.last_activity_secs.store(monotonic_secs(), Ordering::Relaxed);
+    }
+
+    /// 请求立即关闭 WiFi AP 射频
+    #[inline]
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// 检查并重置立即关闭请求
+    #[inline]
+    pub fn take_shutdown_request(&self) -> bool {
+        self.shutdown_requested.swap(false, Ordering::Relaxed)
+    }
+
+    /// 请求重设热点密码为 WPA2
+    #[inline]
+    pub fn request_reconfig(&self, password: String) {
+        let mut guard = self.reconfig_password.lock().unwrap();
+        *guard = Some(password);
+    }
+
+    /// 提取待重设的密码
+    #[inline]
+    pub fn take_reconfig(&self) -> Option<String> {
+        let mut guard = self.reconfig_password.lock().unwrap();
+        guard.take()
+    }
+
+    /// 获取自上次活动以来的秒数
+    #[inline]
+    pub fn elapsed_secs(&self) -> u64 {
+        let elapsed = monotonic_secs().saturating_sub(self.last_activity_secs.load(Ordering::Relaxed));
+        elapsed as u64
+    }
+
+    /// 获取自动关闭剩余秒数
+    #[inline]
+    pub fn remaining_secs(&self, timeout_secs: u64) -> u64 {
+        timeout_secs.saturating_sub(self.elapsed_secs())
+    }
+
+    /// 是否已超时
+    #[inline]
+    pub fn is_timed_out(&self, timeout_secs: u64) -> bool {
+        self.elapsed_secs() >= timeout_secs
+    }
+}
+
+/// WiFi SoftAP 配置辅助函数
+pub fn configure_ap(
     wifi: &mut BlockingWifi<EspWifi<'static>>,
     password: Option<&str>,
 ) -> Result<()> {
@@ -230,11 +285,168 @@ fn configure_ap(
     Ok(())
 }
 
+/// 初始化 WiFi 底层驱动 (此时射频未开启，由 WifiManager 按需启停)
+pub fn init_wifi_ap(
+    modem: Modem<'static>,
+    sys_loop: EspSystemEventLoop,
+    nvs_partition: EspDefaultNvsPartition,
+    initial_password: Option<&str>,
+) -> Result<BlockingWifi<EspWifi<'static>>> {
+    info!("Preparing WiFi driver for SoftAP (SSID: '{}')...", AP_SSID);
+
+    let mut wifi = BlockingWifi::wrap(
+        EspWifi::new(modem, sys_loop.clone(), Some(nvs_partition))?,
+        sys_loop,
+    )?;
+
+    configure_ap(&mut wifi, initial_password)?;
+    Ok(wifi)
+}
+
+/// 综合 WiFi 与 HTTP 服务器生命周期管理器
+pub struct WifiManager {
+    wifi: BlockingWifi<EspWifi<'static>>,
+    server: Option<EspHttpServer<'static>>,
+    auth_store: Arc<Mutex<AuthStore>>,
+    record_ctrl: Arc<Mutex<RecordControl>>,
+    tracker: ActivityTracker,
+    is_active: bool,
+    timeout_secs: u64,
+}
+
+impl WifiManager {
+    pub fn new(
+        wifi: BlockingWifi<EspWifi<'static>>,
+        auth_store: Arc<Mutex<AuthStore>>,
+        record_ctrl: Arc<Mutex<RecordControl>>,
+        tracker: ActivityTracker,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            wifi,
+            server: None,
+            auth_store,
+            record_ctrl,
+            tracker,
+            is_active: false,
+            timeout_secs,
+        }
+    }
+
+    /// 当前 WiFi AP 与 Web 服务是否开启
+    pub fn is_active(&self) -> bool {
+        self.is_active
+    }
+
+    /// 开启 WiFi AP 射频并启动 HTTP Web 服务器
+    pub fn start(&mut self) -> Result<()> {
+        if self.is_active {
+            self.tracker.touch();
+            return Ok(());
+        }
+
+        info!("Starting WiFi SoftAP (SSID: '{}')...", AP_SSID);
+        self.wifi.start().context("Failed to start WiFi RF hardware")?;
+        self.wifi.wait_netif_up().context("Failed to wait for netif UP")?;
+
+        let server = start_web_server(
+            self.auth_store.clone(),
+            self.record_ctrl.clone(),
+            self.tracker.clone(),
+            self.timeout_secs,
+        ).context("Failed to start HTTP server")?;
+
+        self.server = Some(server);
+        self.is_active = true;
+        self.tracker.touch();
+
+        info!("==================================================");
+        info!("📡 [PowerSave] WiFi AP & Web Server ACTIVATED!");
+        info!("Connect to WiFi '{}' -> http://192.168.71.1", AP_SSID);
+        info!("Inactivity timer: {}s auto-shutdown active.", self.timeout_secs);
+        info!("==================================================");
+        Ok(())
+    }
+
+    /// 完全关闭 WiFi 射频并销毁 HTTP 服务任务 (进入极低功耗模式)
+    pub fn stop(&mut self) -> Result<()> {
+        if !self.is_active {
+            return Ok(());
+        }
+
+        info!("Shutting down Web Server & WiFi AP for ultra-low-power mode...");
+        // 1. 释放 HTTP 服务器实例（终止 httpd FreeRTOS 任务并释放 12KB 栈与套接字）
+        self.server = None;
+
+        // 2. 切断 WiFi 射频放大器供电
+        if let Err(e) = self.wifi.stop() {
+            warn!("Warning while stopping WiFi: {:#}", e);
+        }
+
+        self.is_active = false;
+        info!("==================================================");
+        info!("💤 [PowerSave] WiFi AP & Web Server DEACTIVATED.");
+        info!("RF radio is OFF. Device in ultra-low-power recording mode.");
+        info!("Press BOOT button (GPIO0) anytime to re-activate WiFi.");
+        info!("==================================================");
+        Ok(())
+    }
+
+    /// 切换 WiFi 开启/关闭状态 (供物理按键调用)
+    pub fn toggle(&mut self) -> Result<()> {
+        if self.is_active {
+            self.stop()
+        } else {
+            self.start()
+        }
+    }
+
+    /// 重设热点密码为 WPA2
+    pub fn reconfigure_password(&mut self, password: &str) -> Result<()> {
+        configure_ap(&mut self.wifi, Some(password))?;
+        info!("WiFi AP reconfigured with WPA2 password: {}", password);
+        Ok(())
+    }
+
+    /// 定期检查超时与关闭/重配置请求 (供后台监控线程调用)
+    pub fn check_and_handle(&mut self) -> Result<()> {
+        if !self.is_active {
+            return Ok(());
+        }
+
+        // 1. 检查是否有来自 Web 端 /setup 的密码重配置请求
+        if let Some(pwd) = self.tracker.take_reconfig() {
+            if let Err(e) = self.reconfigure_password(&pwd) {
+                warn!("Failed to apply new AP password: {:#}", e);
+            }
+        }
+
+        // 2. 检查是否有来自 Web 页面按钮的立即关闭请求
+        if self.tracker.take_shutdown_request() {
+            info!("⚡ Immediate WiFi shutdown requested via Web API.");
+            self.stop()?;
+            return Ok(());
+        }
+
+        // 3. 检查是否无网页操作超时
+        if self.tracker.is_timed_out(self.timeout_secs) {
+            info!(
+                "⏱️ Inactivity timeout ({}s) reached. Shutting down WiFi AP to save power.",
+                self.timeout_secs
+            );
+            self.stop()?;
+        }
+
+        Ok(())
+    }
+}
+
 /// 启动嵌入式 HTTP Web 服务器
 pub fn start_web_server(
     auth_store: Arc<Mutex<AuthStore>>,
-    wifi_shared: Arc<Mutex<Option<BlockingWifi<EspWifi<'static>>>>>,
     record_ctrl: Arc<Mutex<RecordControl>>,
+    tracker: ActivityTracker,
+    timeout_secs: u64,
 ) -> Result<EspHttpServer<'static>> {
     let server_config = HttpServerConfig {
         stack_size: 12288,
@@ -246,10 +458,12 @@ pub fn start_web_server(
         .context("Failed to start EspHttpServer")?;
 
     // ==========================================
-    // 路由 1: GET / (根路径: 注册页面 或 文件管理控制台)
+    // 路由 1: GET / (根路径: 注册页面 或 文件管理控制台 - 零堆流式响应)
     // ==========================================
     let auth_for_root = auth_store.clone();
+    let tracker_for_root = tracker.clone();
     server.fn_handler("/", Method::Get, move |req| {
+        tracker_for_root.touch();
         let auth = auth_for_root.lock().unwrap();
 
         if !auth.is_registered() {
@@ -262,16 +476,16 @@ pub fn start_web_server(
             return send_unauthorized_response(req);
         }
 
-        let html = render_dashboard_page();
-        send_html_response(req, 200, "OK", &html)
+        send_dashboard_response(req)
     })?;
 
     // ==========================================
     // 路由 2: POST /setup (初次密码设置与激活)
     // ==========================================
     let auth_for_setup = auth_store.clone();
-    let wifi_for_setup = wifi_shared.clone();
+    let tracker_for_setup = tracker.clone();
     server.fn_handler::<anyhow::Error, _>("/setup", Method::Post, move |mut req| {
+        tracker_for_setup.touch();
         let mut body = Vec::new();
         let mut buf = [0u8; 128];
         loop {
@@ -314,25 +528,12 @@ pub fn start_web_server(
             }
         }
 
-        // 先发送成功页面给浏览器，确保用户能看到新密码提示
+        // 登记热点 WPA2 密码重设请求给 WifiManager
+        tracker_for_setup.request_reconfig(pwd.clone());
+
+        // 发送成功页面给浏览器
         let html = render_setup_success_page(&pwd);
         let _ = send_html_response(req, 200, "OK", &html);
-
-        // 然后异步切换 WiFi 热点模式为 WPA2 加密
-        let pwd_clone = pwd.clone();
-        let wifi_bg = wifi_for_setup.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            if let Ok(mut wifi_guard) = wifi_bg.lock() {
-                if let Some(ref mut wifi) = *wifi_guard {
-                    if let Err(e) = configure_ap(wifi, Some(&pwd_clone)) {
-                        warn!("Failed to reconfigure WiFi AP: {:#}", e);
-                    } else {
-                        info!("WiFi AP reconfigured with WPA2 password. Old connections reset.");
-                    }
-                }
-            }
-        });
 
         Ok(())
     })?;
@@ -342,7 +543,9 @@ pub fn start_web_server(
     // ==========================================
     let auth_for_start = auth_store.clone();
     let ctrl_for_start = record_ctrl.clone();
+    let tracker_for_start = tracker.clone();
     server.fn_handler::<anyhow::Error, _>("/api/record/start", Method::Post, move |req| {
+        tracker_for_start.touch();
         let auth = auth_for_start.lock().unwrap();
         if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
             return send_unauthorized_response(req);
@@ -362,7 +565,9 @@ pub fn start_web_server(
     // ==========================================
     let auth_for_stop = auth_store.clone();
     let ctrl_for_stop = record_ctrl.clone();
+    let tracker_for_stop = tracker.clone();
     server.fn_handler::<anyhow::Error, _>("/api/record/stop", Method::Post, move |req| {
+        tracker_for_stop.touch();
         let auth = auth_for_stop.lock().unwrap();
         if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
             return send_unauthorized_response(req);
@@ -378,30 +583,52 @@ pub fn start_web_server(
     })?;
 
     // ==========================================
-    // 路由 5: GET /api/status (查询当前录制状态与帧数)
+    // 路由 5: GET /api/status (查询状态与剩余倒计时)
     // ==========================================
     let auth_for_status = auth_store.clone();
     let ctrl_for_status = record_ctrl.clone();
+    let tracker_for_status = tracker.clone();
     server.fn_handler::<anyhow::Error, _>("/api/status", Method::Get, move |req| {
+        tracker_for_status.touch();
         let auth = auth_for_status.lock().unwrap();
         if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
             return send_unauthorized_response(req);
         }
 
         let ctrl = ctrl_for_status.lock().unwrap();
+        let remaining_s = tracker_for_status.remaining_secs(timeout_secs);
         let json = format!(
-            r#"{{"recording":{},"session":"{}","part":{},"frames":{}}}"#,
-            ctrl.is_recording, ctrl.current_session, ctrl.current_part, ctrl.frames_recorded
+            r#"{{"recording":{},"session":"{}","part":{},"frames":{},"wifi_remaining_s":{},"wifi_timeout_s":{}}}"#,
+            ctrl.is_recording, ctrl.current_session, ctrl.current_part, ctrl.frames_recorded,
+            remaining_s, timeout_secs
         );
 
         send_json_response(req, 200, &json)
     })?;
 
     // ==========================================
-    // 路由 6: GET /download (文件安全分块流式下载)
+    // 路由 6: POST /api/wifi/off (网页端请求立即关闭 WiFi 节电)
+    // ==========================================
+    let auth_for_wifi_off = auth_store.clone();
+    let tracker_for_wifi_off = tracker.clone();
+    server.fn_handler::<anyhow::Error, _>("/api/wifi/off", Method::Post, move |req| {
+        let auth = auth_for_wifi_off.lock().unwrap();
+        if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
+            return send_unauthorized_response(req);
+        }
+
+        info!("Web command: Manual WiFi AP shutdown requested");
+        tracker_for_wifi_off.request_shutdown();
+        send_json_response(req, 200, r#"{"status":"ok","message":"WiFi AP shutting down"}"#)
+    })?;
+
+    // ==========================================
+    // 路由 7: GET /download (文件安全分块流式下载)
     // ==========================================
     let auth_for_dl = auth_store.clone();
+    let tracker_for_dl = tracker.clone();
     server.fn_handler::<anyhow::Error, _>("/download", Method::Get, move |req| {
+        tracker_for_dl.touch();
         let auth = auth_for_dl.lock().unwrap();
         if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
             return send_unauthorized_response(req);
@@ -656,105 +883,167 @@ fn render_setup_success_page(password: &str) -> String {
     )
 }
 
-/// 渲染支持中/英/日多语言切换与开始/停止录制控制的综合管理控制台
-fn render_dashboard_page() -> String {
-    let mut file_list_html = String::new();
+/// 格式化适配器：允许 write!() 直接将格式化结果分块写入 HTTP 响应流，零堆内存分配
+struct RespWriter<'a, W> {
+    writer: &'a mut W,
+}
 
+impl<'a, W: EmbedWrite> std::fmt::Write for RespWriter<'a, W> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.writer.write_all(s.as_bytes()).map_err(|_| std::fmt::Error)
+    }
+}
+
+/// 流式遍历 SD 卡目录并直接写入 HTTP 响应流 (彻底消灭几十KB大字符串堆分配)
+fn stream_file_list<W: EmbedWrite>(writer: &mut W) -> anyhow::Result<()> {
+    use std::fmt::Write as FmtWrite;
+    let mut w = RespWriter { writer };
+
+    let mut session_names: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sdcard") {
-        let mut dirs: Vec<_> = entries.flatten().collect();
-        dirs.sort_by_key(|e| e.file_name());
-
-        for dir_entry in dirs {
-            if let Ok(ft) = dir_entry.file_type() {
-                let name = dir_entry.file_name().into_string().unwrap_or_default();
-                if ft.is_dir() && name.starts_with("session_") {
-                    file_list_html.push_str(&format!(
-                        "<div class='session-box'><h3>📁 <span class='i18n-session'>会话目录</span>: {}</h3><ul class='file-list'>",
-                        name
-                    ));
-
-                    let dir_path = format!("/sdcard/{}", name);
-                    if let Ok(sub_entries) = std::fs::read_dir(&dir_path) {
-                        let mut files: Vec<_> = sub_entries.flatten().collect();
-                        files.sort_by_key(|e| e.file_name());
-
-                        if files.is_empty() {
-                            file_list_html.push_str("<li class='empty i18n-empty-folder'>(空目录)</li>");
-                        }
-
-                        for file in files {
-                            let fname = file.file_name().into_string().unwrap_or_default();
-                            let flen = file.metadata().map(|m| m.len()).unwrap_or(0);
-                            let size_str = format_size(flen);
-                            let download_path = format!("{}/{}", name, fname);
-
-                            file_list_html.push_str(&format!(
-                                r#"<li>
-                                    <span class='fname'>📄 {}</span>
-                                    <span class='fsize'>{}</span>
-                                    <a class='dl-btn' href='/download?file={}'><span class='i18n-dl'>⬇️ 下载</span></a>
-                                  </li>"#,
-                                fname, size_str, download_path
-                            ));
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        if name.starts_with("session_") {
+                            session_names.push(name);
                         }
                     }
-
-                    file_list_html.push_str("</ul></div>");
                 }
             }
         }
     }
 
-    if file_list_html.is_empty() {
-        file_list_html = "<div class='empty-card i18n-no-files'>当前 SD 卡暂无录制文件。</div>".to_string();
+    if session_names.is_empty() {
+        w.writer
+            .write_all("<div class='empty-card i18n-no-files'>当前 SD 卡暂无录制文件。</div>".as_bytes())
+            .map_err(|e| anyhow!("Failed to write empty card: {:?}", e))?;
+        return Ok(());
     }
 
-    format!(
-        r#"<!DOCTYPE html>
+    session_names.sort();
+
+    for s_name in session_names {
+        write!(
+            w,
+            "<div class='session-box'><h3>📁 <span class='i18n-session'>会话目录</span>: {}</h3><ul class='file-list'>",
+            s_name
+        ).map_err(|e| anyhow!("Failed to write session header: {:?}", e))?;
+
+        let dir_path = format!("/sdcard/{}", s_name);
+        let mut file_entries = Vec::new();
+
+        if let Ok(sub_entries) = std::fs::read_dir(&dir_path) {
+            for f in sub_entries.flatten() {
+                let fname = f.file_name().into_string().unwrap_or_default();
+                let flen = f.metadata().map(|m| m.len()).unwrap_or(0);
+                file_entries.push((fname, flen));
+            }
+        }
+
+        if file_entries.is_empty() {
+            w.writer
+                .write_all("<li class='empty i18n-empty-folder'>(空目录)</li>".as_bytes())
+                .map_err(|e| anyhow!("Failed to write empty folder: {:?}", e))?;
+        } else {
+            file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (fname, flen) in file_entries {
+                let size_str = format_size(flen);
+                write!(
+                    w,
+                    r#"<li><span class='fname'>📄 {}</span><span class='fsize'>{}</span><a class='dl-btn' href='/download?file={}/{}'><span class='i18n-dl'>⬇️ 下载</span></a></li>"#,
+                    fname, size_str, s_name, fname
+                ).map_err(|e| anyhow!("Failed to write file row: {:?}", e))?;
+            }
+        }
+
+        w.writer
+            .write_all(b"</ul></div>")
+            .map_err(|e| anyhow!("Failed to close session box: {:?}", e))?;
+    }
+
+    Ok(())
+}
+
+/// 零堆内存分配流式发送控制台页面
+fn send_dashboard_response<C: embedded_svc::http::server::Connection>(
+    req: Request<C>,
+) -> anyhow::Result<()> {
+    let headers = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Connection", "close"),
+    ];
+    let mut resp = req
+        .into_response(200, Some("OK"), &headers)
+        .map_err(|e| anyhow!("Failed to initiate response: {:?}", e))?;
+
+    // 1. 发送头部静态 HTML / CSS (存放在 Flash ROM, 0 内存占用)
+    resp.write_all(DASHBOARD_HEAD.as_bytes())
+        .map_err(|e| anyhow!("Failed to write dashboard head: {:?}", e))?;
+
+    // 2. 流式遍历 SD 卡并逐行写入文件列表
+    stream_file_list(&mut resp)?;
+
+    // 3. 发送尾部容器闭合标签与 JavaScript 脚本 (存放在 Flash ROM, 0 内存占用)
+    resp.write_all(DASHBOARD_TAIL.as_bytes())
+        .map_err(|e| anyhow!("Failed to write dashboard tail: {:?}", e))?;
+
+    Ok(())
+}
+
+const DASHBOARD_HEAD: &str = r#"<!DOCTYPE html>
 <html>
 <head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width, initial-scale=1'>
   <title>Monad ESP32-S3 Control Center</title>
   <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f6f8; margin: 0; padding: 20px; color: #333; }}
-    .container {{ max-width: 820px; margin: 0 auto; }}
-    header {{ background: white; padding: 18px 24px; border-radius: 12px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }}
-    h1 {{ margin: 0; font-size: 19px; color: #2c3e50; display: flex; align-items: center; gap: 8px; }}
-    .header-right {{ display: flex; align-items: center; gap: 12px; }}
-    .user-badge {{ font-size: 12px; background: #e8f4fd; color: #2980b9; padding: 5px 12px; border-radius: 20px; font-weight: 600; }}
-    .lang-selector {{ display: flex; background: #eee; border-radius: 6px; padding: 2px; }}
-    .lang-opt {{ border: none; background: transparent; padding: 4px 10px; border-radius: 4px; font-size: 12px; cursor: pointer; color: #555; }}
-    .lang-opt.active {{ background: white; color: #2c3e50; font-weight: bold; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f6f8; margin: 0; padding: 20px; color: #333; }
+    .container { max-width: 820px; margin: 0 auto; }
+    header { background: white; padding: 18px 24px; border-radius: 12px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    h1 { margin: 0; font-size: 19px; color: #2c3e50; display: flex; align-items: center; gap: 8px; }
+    .header-right { display: flex; align-items: center; gap: 12px; }
+    .user-badge { font-size: 12px; background: #e8f4fd; color: #2980b9; padding: 5px 12px; border-radius: 20px; font-weight: 600; }
+    .lang-selector { display: flex; background: #eee; border-radius: 6px; padding: 2px; }
+    .lang-opt { border: none; background: transparent; padding: 4px 10px; border-radius: 4px; font-size: 12px; cursor: pointer; color: #555; }
+    .lang-opt.active { background: white; color: #2c3e50; font-weight: bold; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
     
-    .panel {{ background: white; border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }}
-    .panel-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; flex-wrap: wrap; gap: 10px; }}
-    .status-badge {{ font-size: 14px; padding: 6px 14px; border-radius: 20px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }}
-    .status-idle {{ background: #f0f2f5; color: #666; }}
-    .status-rec {{ background: #fde8e8; color: #e02424; animation: pulse 1.5s infinite; }}
-    @keyframes pulse {{ 0% {{ opacity: 1; }} 50% {{ opacity: 0.6; }} 100% {{ opacity: 1; }} }}
+    .panel { background: white; border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }
+    .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; flex-wrap: wrap; gap: 10px; }
+    .status-badge { font-size: 14px; padding: 6px 14px; border-radius: 20px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+    .status-idle { background: #f0f2f5; color: #666; }
+    .status-rec { background: #fde8e8; color: #e02424; animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
     
-    .controls {{ display: flex; gap: 12px; }}
-    .btn {{ padding: 10px 22px; border-radius: 8px; font-size: 14px; font-weight: bold; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 6px; }}
-    .btn-start {{ background: #27ae60; color: white; }}
-    .btn-start:hover {{ background: #219150; }}
-    .btn-stop {{ background: #e74c3c; color: white; }}
-    .btn-stop:hover {{ background: #c0392b; }}
-    .btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+    .controls { display: flex; gap: 12px; }
+    .btn { padding: 10px 22px; border-radius: 8px; font-size: 14px; font-weight: bold; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 6px; }
+    .btn-start { background: #27ae60; color: white; }
+    .btn-start:hover { background: #219150; }
+    .btn-stop { background: #e74c3c; color: white; }
+    .btn-stop:hover { background: #c0392b; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .power-panel { background: #eef7ff; border: 1px solid #b9dcfb; border-radius: 12px; padding: 14px 20px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+    .power-info { display: flex; align-items: center; gap: 12px; }
+    .power-icon { font-size: 24px; }
+    .power-hint { font-size: 13px; color: #4b6584; margin-top: 3px; }
+    .countdown { font-weight: bold; color: #e67e22; font-size: 16px; }
+    .btn-power { background: #e67e22; color: white; }
+    .btn-power:hover { background: #d35400; }
     
-    .tip-box {{ background: #fff8e1; border-left: 4px solid #ffb300; padding: 12px 16px; font-size: 13px; color: #6d4c41; margin-bottom: 20px; border-radius: 4px; }}
+    .tip-box { background: #fff8e1; border-left: 4px solid #ffb300; padding: 12px 16px; font-size: 13px; color: #6d4c41; margin-bottom: 20px; border-radius: 4px; }
     
-    .session-box {{ background: white; border-radius: 12px; padding: 18px; margin-bottom: 16px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }}
-    .session-box h3 {{ margin-top: 0; margin-bottom: 12px; font-size: 15px; color: #34495e; border-bottom: 1px solid #f0f0f0; padding-bottom: 8px; }}
-    .file-list {{ list-style: none; padding: 0; margin: 0; }}
-    .file-list li {{ display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #f8f9fa; font-size: 14px; }}
-    .file-list li:last-child {{ border-bottom: none; }}
-    .fname {{ font-family: monospace; font-size: 14px; color: #2c3e50; }}
-    .fsize {{ color: #888; font-size: 13px; margin: 0 15px; }}
-    .dl-btn {{ background: #2980b9; color: white; text-decoration: none; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }}
-    .dl-btn:hover {{ background: #1f618d; }}
-    .empty {{ color: #999; font-style: italic; padding: 10px 0; }}
-    .empty-card {{ background: white; padding: 40px; text-align: center; color: #888; border-radius: 12px; }}
+    .session-box { background: white; border-radius: 12px; padding: 18px; margin-bottom: 16px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }
+    .session-box h3 { margin-top: 0; margin-bottom: 12px; font-size: 15px; color: #34495e; border-bottom: 1px solid #f0f0f0; padding-bottom: 8px; }
+    .file-list { list-style: none; padding: 0; margin: 0; }
+    .file-list li { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #f8f9fa; font-size: 14px; }
+    .file-list li:last-child { border-bottom: none; }
+    .fname { font-family: monospace; font-size: 14px; color: #2c3e50; }
+    .fsize { color: #888; font-size: 13px; margin: 0 15px; }
+    .dl-btn { background: #2980b9; color: white; text-decoration: none; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+    .dl-btn:hover { background: #1f618d; }
+    .empty { color: #999; font-style: italic; padding: 10px 0; }
+    .empty-card { background: white; padding: 40px; text-align: center; color: #888; border-radius: 12px; }
   </style>
 </head>
 <body>
@@ -770,6 +1059,21 @@ fn render_dashboard_page() -> String {
         </div>
       </div>
     </header>
+
+    <div class='power-panel'>
+      <div class='power-info'>
+        <span class='power-icon'>🔋</span>
+        <div>
+          <strong id='txt-wifi-title'>户外低功耗节能模式</strong>
+          <div class='power-hint' id='txt-wifi-hint'>
+            WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>60</span> 秒后自动切断以节省电量。按主板 <strong>BOOT</strong> 键可重新唤醒。
+          </div>
+        </div>
+      </div>
+      <button class='btn btn-power' onclick='turnOffWifi()' id='btn-wifi-off'>
+        ⚡ <span id='txt-btn-wifi-off'>立即关闭 WiFi 省电</span>
+      </button>
+    </div>
 
     <div class='panel'>
       <div class='panel-header'>
@@ -789,59 +1093,75 @@ fn render_dashboard_page() -> String {
     </div>
 
     <div id='files-container'>
-      {}
-    </div>
+"#;
+
+const DASHBOARD_TAIL: &str = r#"    </div>
   </div>
 
   <script>
-    const i18n = {{
-      zh: {{
+    const i18n = {
+      zh: {
         title: "🗄️ Monad ESP32-S3 黑匣子控制中心",
         user: "user (已验证)",
         idle: "⚪ 待机中 (未录制)",
         recording: "🔴 正在录制中...",
         btn_start: "开始录制",
         btn_stop: "停止录制 (写Footer)",
+        wifi_title: "户外低功耗节能模式",
+        wifi_hint: "WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>--</span> 秒后自动切断以节省电量。按主板 <strong>BOOT</strong> 键可重新唤醒。",
+        btn_wifi_off: "立即关闭 WiFi 省电",
+        confirm_wifi_off: "确定要立即切断 WiFi AP 射频进入省电模式吗？\n\n录制不受影响。下次需要查看或导出数据时，请按板载 BOOT 键重新开启 WiFi。",
+        wifi_off_alert: "WiFi AP 正在切断射频进入极低功耗模式。\n\n下次需要使用时，请按开发板上的 BOOT 键重新唤醒 WiFi！",
         tip: "💡 <strong>PlotJuggler 提示</strong>：下载同一会话目录下的所有 <code>part_*.mcap</code>，并在 PlotJuggler 中全选载入，即可自动合并为一条完整连续波形！",
         session_prefix: "会话目录",
         dl: "⬇️ 下载",
         no_files: "当前 SD 卡暂无录制文件。",
         empty_folder: "(空目录)",
-        confirm_stop: "确定要停止当前录制并安全封口写入 Footer 吗？"
-      }},
-      en: {{
+        confirm_stop: "确定要停止当前录制？"
+      },
+      en: {
         title: "🗄️ Monad ESP32-S3 Control Center",
         user: "user (Authenticated)",
         idle: "⚪ Standby (Idle)",
         recording: "🔴 Recording...",
         btn_start: "Start Recording",
         btn_stop: "Stop & Finalize",
+        wifi_title: "Outdoor Low-Power Mode",
+        wifi_hint: "WiFi RF auto-shuts down after <span id='wifi-countdown' class='countdown'>--</span>s of inactivity to save battery. Press <strong>BOOT</strong> on board to wake.",
+        btn_wifi_off: "Turn Off WiFi (Save Power)",
+        confirm_wifi_off: "Turn off WiFi AP now?\n\nRecording will continue uninterrupted. Press BOOT button on the board anytime to re-enable WiFi.",
+        wifi_off_alert: "WiFi AP is shutting down for ultra-low-power mode.\n\nPress on-board BOOT button anytime to reconnect!",
         tip: "💡 <strong>PlotJuggler Tip</strong>: Select all <code>part_*.mcap</code> files in the session folder to merge into one continuous waveform!",
         session_prefix: "Session Folder",
         dl: "⬇️ Download",
         no_files: "No recorded files found on SD card.",
         empty_folder: "(Empty folder)",
-        confirm_stop: "Stop current recording and finalize MCAP footer?"
-      }},
-      ja: {{
+        confirm_stop: "Stop current recording?"
+      },
+      ja: {
         title: "🗄️ Monad ESP32-S3 コントロールセンター",
         user: "user (認証済み)",
         idle: "⚪ 待機中 (未記録)",
         recording: "🔴 記録中...",
         btn_start: "録画開始",
         btn_stop: "録画停止 (フッター保存)",
+        wifi_title: "屋外低消費電力モード",
+        wifi_hint: "省電力のため、Web操作なし<span id='wifi-countdown' class='countdown'>--</span>秒後にWiFi RFが自動停止します。基板の<strong>BOOT</strong>ボタンで再起動できます。",
+        btn_wifi_off: "今すぐWiFiをOFF (節電)",
+        confirm_wifi_off: "今すぐWiFi APを停止しますか？\n\n記録は継続されます。再接続時は基板のBOOTボタンを押してください。",
+        wifi_off_alert: "WiFi APを停止し省電力モードに入ります。\n\n次回接続時は基板のBOOTボタンを押してください！",
         tip: "💡 <strong>PlotJugglerのヒント</strong>：セッション内の全 <code>part_*.mcap</code> を同時に読み込むと、1本の連続した波形として自動結合されます！",
         session_prefix: "セッションフォルダ",
         dl: "⬇️ ダウンロード",
         no_files: "SDカードに録画ファイルがありません。",
         empty_folder: "(空のフォルダ)",
-        confirm_stop: "記録を停止し、MCAPフッターを保存しますか？"
-      }}
-    }};
+        confirm_stop: "記録を停止？"
+      }
+    };
 
     let currentLang = localStorage.getItem('monad_lang') || 'zh';
 
-    function setLang(lang) {{
+    function setLang(lang) {
       currentLang = lang;
       localStorage.setItem('monad_lang', lang);
       document.querySelectorAll('.lang-opt').forEach(b => b.classList.remove('active'));
@@ -851,6 +1171,9 @@ fn render_dashboard_page() -> String {
       const t = i18n[lang];
       document.getElementById('txt-title').innerHTML = t.title;
       document.getElementById('txt-user').innerText = t.user;
+      document.getElementById('txt-wifi-title').innerText = t.wifi_title;
+      document.getElementById('txt-wifi-hint').innerHTML = t.wifi_hint;
+      document.getElementById('txt-btn-wifi-off').innerText = t.btn_wifi_off;
       document.getElementById('txt-btn-start').innerText = t.btn_start;
       document.getElementById('txt-btn-stop').innerText = t.btn_stop;
       document.getElementById('txt-tip').innerHTML = t.tip;
@@ -859,13 +1182,13 @@ fn render_dashboard_page() -> String {
       document.querySelectorAll('.i18n-no-files').forEach(e => e.innerText = t.no_files);
       document.querySelectorAll('.i18n-empty-folder').forEach(e => e.innerText = t.empty_folder);
       updateStatusBadge();
-    }}
+    }
 
     let isRecordingGlobal = false;
     let sessionNameGlobal = "";
     let frameCountGlobal = 0;
 
-    function updateStatusBadge() {{
+    function updateStatusBadge() {
       const t = i18n[currentLang];
       const badge = document.getElementById('status-badge');
       const stext = document.getElementById('status-text');
@@ -873,72 +1196,85 @@ fn render_dashboard_page() -> String {
       const btnStart = document.getElementById('btn-start');
       const btnStop = document.getElementById('btn-stop');
 
-      if (isRecordingGlobal) {{
+      if (isRecordingGlobal) {
         badge.className = 'status-badge status-rec';
         stext.innerText = t.recording;
-        info.innerText = `Session: ${{sessionNameGlobal}} | Frames: ${{frameCountGlobal}}`;
+        info.innerText = `Session: ${sessionNameGlobal} | Frames: ${frameCountGlobal}`;
         btnStart.disabled = true;
         btnStop.disabled = false;
-      }} else {{
+      } else {
         badge.className = 'status-badge status-idle';
         stext.innerText = t.idle;
         info.innerText = '';
         btnStart.disabled = false;
         btnStop.disabled = true;
-      }}
-    }}
+      }
+    }
 
-    async function pollStatus() {{
-      try {{
+    async function pollStatus() {
+      try {
         const res = await fetch('/api/status');
-        if (res.ok) {{
+        if (res.ok) {
           const data = await res.json();
           isRecordingGlobal = data.recording;
           sessionNameGlobal = data.session;
           frameCountGlobal = data.frames;
+          if (data.wifi_remaining_s !== undefined) {
+            const cd = document.getElementById('wifi-countdown');
+            if (cd) cd.innerText = data.wifi_remaining_s;
+          }
           updateStatusBadge();
-        }}
-      }} catch (e) {{}}
-    }}
+        }
+      } catch (e) {}
+    }
 
-    async function startRec() {{
+    async function turnOffWifi() {
+      const t = i18n[currentLang];
+      if (!confirm(t.confirm_wifi_off)) return;
+      try {
+        await fetch('/api/wifi/off', { method: 'POST' });
+        alert(t.wifi_off_alert);
+      } catch (e) {
+        alert(t.wifi_off_alert);
+      }
+    }
+
+    async function startRec() {
       const btn = document.getElementById('btn-start');
       btn.disabled = true;
-      try {{
-        const res = await fetch('/api/record/start', {{ method: 'POST' }});
-        if (res.ok) {{
+      try {
+        const res = await fetch('/api/record/start', { method: 'POST' });
+        if (res.ok) {
           await pollStatus();
-        }}
-      }} catch (e) {{
+        }
+      } catch (e) {
         alert('启动录制失败: ' + e);
-      }}
-    }}
+      }
+    }
 
-    async function stopRec() {{
+    async function stopRec() {
       const t = i18n[currentLang];
       if (!confirm(t.confirm_stop)) return;
       const btn = document.getElementById('btn-stop');
       btn.disabled = true;
-      try {{
-        const res = await fetch('/api/record/stop', {{ method: 'POST' }});
-        if (res.ok) {{
+      try {
+        const res = await fetch('/api/record/stop', { method: 'POST' });
+        if (res.ok) {
           await pollStatus();
           setTimeout(() => location.reload(), 800);
-        }}
-      }} catch (e) {{
+        }
+      } catch (e) {
         alert('停止录制失败: ' + e);
-      }}
-    }}
+      }
+    }
 
     setLang(currentLang);
     pollStatus();
     setInterval(pollStatus, 1000);
   </script>
 </body>
-</html>"#,
-        file_list_html
-    )
-}
+</html>
+"#;
 
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {

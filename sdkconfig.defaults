@@ -4,6 +4,9 @@
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=64
 
+# FreeRTOS 1000Hz (1ms tick) for high-frequency hard real-time sampling
+CONFIG_FREERTOS_HZ=1000
+
 # Rust often needs a bit of an extra main task stack size compared to C (the default is 3K)
 # You might have to increase this further if you allocate large stack variables in the main task
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

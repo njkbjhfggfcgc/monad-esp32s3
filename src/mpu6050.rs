@@ -255,6 +255,19 @@ impl<'a, 'd> Mpu6050<'a, 'd> {
         Ok(())
     }
 
+    /// 启用硬件数据就绪中断 (Data Ready Interrupt)
+    /// 配置 INT 引脚为推挽输出、高电平有效、电平锁存、并在读取数据后自动清除
+    pub fn enable_data_ready_interrupt(&mut self) -> Result<()> {
+        // 0x30: Active High, Push-Pull, Latch until cleared, Clear on any read (INT_RD_CLEAR = 1)
+        self.write_reg(REG_INT_PIN_CFG, 0x30)
+            .context("failed to configure INT_PIN_CFG")?;
+        // 0x01: DATA_RDY_EN (bit 0)
+        self.write_reg(REG_INT_ENABLE, 0x01)
+            .context("failed to enable DATA_RDY_INT")?;
+        info!("MPU6050 data ready interrupt enabled (Active High, Latch, Auto-clear on read)");
+        Ok(())
+    }
+
     /// 读取 WHO_AM_I 寄存器
     pub fn who_am_i(&mut self) -> Result<u8> {
         self.read_reg(REG_WHO_AM_I)

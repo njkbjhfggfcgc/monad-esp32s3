@@ -132,6 +132,57 @@ impl<'a, 'd> Ads1115<'a, 'd> {
         Ok(())
     }
 
+    /// 立即触发指定通道单次转换 (零等待，仅单次 I2C 写入，耗时 < 70µs)
+    pub fn trigger_conversion(&mut self, channel: Channel) -> Result<()> {
+        let config: u16 = 0x8000 // OS = 1
+            | channel.mux_bits()
+            | self.gain.pga_bits()
+            | 0x0100 // Single-shot mode
+            | (self.data_rate as u16)
+            | 0x0003; // Disable comparator
+        self.write_reg16(REG_CONFIG, config)
+            .context("failed to trigger ADS1115 conversion")
+    }
+
+    /// 读取上一次转换寄存器的数值 (零等待，仅单次 I2C 读取，耗时 < 70µs)
+    pub fn read_last_conversion(&mut self) -> Result<i16> {
+        let raw = self.read_reg16(REG_CONVERSION)?;
+        Ok(raw as i16)
+    }
+
+    /// 极速非阻塞交替采样流水线：专为 400Hz 高频主循环设计
+    /// 利用 ADS1115 在后台硬件转换（耗时约 1.16ms），各帧之间无任何阻塞等待！
+    /// 偶数帧读取 A0 结果并启动 A1 转换；奇数帧读取 A1 结果并启动 A0 转换。
+    /// 总体每次调用仅花费约 140µs I2C 交互时间，两通道各自以 200Hz 刷新！
+    pub fn poll_alternating_displacements(
+        &mut self,
+        step: &mut u8,
+        last_disp1: &mut f32,
+        last_disp2: &mut f32,
+    ) -> (f32, f32) {
+        if *step == 0 {
+            // 1. 读取 A0 转换结果 (上一次触发已完成)
+            if let Ok(raw) = self.read_last_conversion() {
+                let v = (raw.max(0) as f32) * self.gain.lsb_voltage();
+                *last_disp1 = self.voltage_to_displacement(v);
+            }
+            // 2. 触发 A1 转换
+            let _ = self.trigger_conversion(Channel::Ain1);
+            *step = 1;
+        } else {
+            // 1. 读取 A1 转换结果 (上一次触发已完成)
+            if let Ok(raw) = self.read_last_conversion() {
+                let v = (raw.max(0) as f32) * self.gain.lsb_voltage();
+                *last_disp2 = self.voltage_to_displacement(v);
+            }
+            // 2. 触发 A0 转换
+            let _ = self.trigger_conversion(Channel::Ain0);
+            *step = 0;
+        }
+
+        (*last_disp1, *last_disp2)
+    }
+
     /// 单次触发并读取指定通道的原始 16 位有符号值
     pub fn read_channel_raw(&mut self, channel: Channel) -> Result<i16> {
         // 构建 16 位配置寄存器内容:

@@ -28,14 +28,18 @@ use ads1115::{Ads1115, DataRate, PgaGain, ADS1115_I2C_ADDR_GND};
 use mcap::{McapRecorder, SyncFile};
 use mpu6050::{AccelScale, DlpfConfig, GyroScale, Mpu6050, MPU6050_I2C_ADDR_DEFAULT};
 use sdcard::SdCard;
-use web::{init_wifi_ap, start_web_server, AuthStore, RecordControl};
+use web::{
+    init_wifi_ap, ActivityTracker, AuthStore, RecordControl, WifiManager, WIFI_START_ON_BOOT,
+    WIFI_TIMEOUT_SECS,
+};
 
 /// 采样与系统时序配置
-pub const SAMPLE_RATE_HZ: u32 = 100; // 100 Hz 高频硬实时采样
-pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(10); // 10 ms 周期
-pub const QUEUE_CAPACITY: usize = 128; // 队列容量 (在 100Hz 下提供 1.28 秒完全抗抖动缓冲)
-pub const LOG_INTERVAL_FRAMES: u64 = 100; // 每 100 帧 (1 秒) 输出一次摘要日志和物理落盘
-pub const SEGMENT_FRAMES: u64 = 6000; // 每 6000 帧 (1 分钟) 自动切卷一次并写入 Footer
+pub const SAMPLE_RATE_HZ: u32 = 500; // 500 Hz 硬件中断触发极速硬实时采样
+pub const SAMPLE_INTERVAL: Duration = Duration::from_micros(2000); // 2.0 ms (2000 µs) 周期
+pub const QUEUE_CAPACITY: usize = 1024; // 队列容量 (在 500Hz 下提供 2.05 秒抗物理抖动缓冲)
+pub const LOG_INTERVAL_FRAMES: u64 = 500; // 每 500 帧 (1 秒) 输出一次摘要日志
+pub const FLUSH_INTERVAL_FRAMES: u64 = 1500; // 每 1500 帧 (3 秒) 物理落盘一次，消除高频 f_sync 带来的 SD 卡硬件卡顿
+pub const SEGMENT_FRAMES: u64 = 30000; // 每 30000 帧 (1 分钟) 自动切卷一次并写入 Footer
 
 /// 预编译的 Protobuf FileDescriptorSet 二进制描述符 (内嵌在 MCAP 文件头中，PlotJuggler 开箱自解析)
 const TELEMETRY_DESCRIPTOR_SET: &[u8] = include_bytes!("telemetry.desc");
@@ -141,35 +145,27 @@ impl SensorFrame {
 }
 
 /// 扫描 SD 卡上已有的 session_XXXX 目录，自动递增生成下一个专属会话目录 (如 /sdcard/session_0001)
-/// 彻底摆脱 1970 年份的困扰，纯离线环境下永远自增整洁
 fn create_session_directory(base_dir: &str) -> Option<String> {
-    let mut max_id: u32 = 0;
+    let max_id = std::fs::read_dir(base_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name().into_string().ok()?;
+            let num_str = file_name.strip_prefix("session_")?;
+            num_str.parse::<u32>().ok()
+        })
+        .max();
 
-    // 扫描根目录下所有 session_ 开头的目录并解析编号
-    if let Ok(entries) = std::fs::read_dir(base_dir) {
-        for entry in entries.flatten() {
-            if let Ok(file_name) = entry.file_name().into_string() {
-                if file_name.starts_with("session_") {
-                    if let Ok(num) = file_name["session_".len()..].parse::<u32>() {
-                        if num > max_id {
-                            max_id = num;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let next_id = max_id + 1;
+    let next_id = max_id.unwrap_or(0) + 1;
     let dir_path = format!("{}/session_{:04}", base_dir, next_id);
 
     match std::fs::create_dir_all(&dir_path) {
         Ok(_) => {
-            info!("Created recording session directory: {}", dir_path);
+            info!("Successfully created session directory on SD: {}", dir_path);
             Some(dir_path)
         }
         Err(e) => {
-            warn!("Failed to create directory {}: {:#}", dir_path, e);
+            error!("Failed to physically create directory {}: {:#}", dir_path, e);
             None
         }
     }
@@ -178,6 +174,11 @@ fn create_session_directory(base_dir: &str) -> Option<String> {
 /// 在当前会话目录内创建顺序切片文件 (如 .../part_0000.mcap, .../part_0001.mcap)
 /// 内嵌预编译好的 Protobuf FileDescriptorSet，PlotJuggler 打开即用
 fn create_segment_file(session_dir: &str, part_index: u32) -> Option<(McapRecorder<SyncFile>, u16, String)> {
+    // 防御性确保会话目录物理存在
+    if let Err(e) = std::fs::create_dir_all(session_dir) {
+        warn!("Ensuring session dir failed for {}: {:#}", session_dir, e);
+    }
+
     let file_path = format!("{}/part_{:04}.mcap", session_dir, part_index);
     info!("Opening segment file [part #{:04}]: {}", part_index, file_path);
     match McapRecorder::create(&file_path) {
@@ -216,21 +217,39 @@ fn create_segment_file(session_dir: &str, part_index: u32) -> Option<(McapRecord
 }
 
 /// 采集任务线程函数 (Core 0, 高优先级 15)
-/// 专门负责 100Hz 定时采样、姿态计算与数据推送，绝不触碰任何阻塞性 I/O
+/// 采集任务线程函数 (Core 0, 高优先级 15)
+/// 由 MPU6050 GPIO41 硬件中断驱动 (500Hz)，完成传感器硬实时采样与数据推送，绝不触碰任何阻塞性 I/O
 fn sampler_task(
     i2c_driver: I2cDriver<'static>,
+    int_gpio: esp_idf_svc::hal::gpio::Gpio41,
     tx: SyncSender<SensorFrame>,
     running: Arc<AtomicBool>,
 ) {
     let i2c_bus = RefCell::new(i2c_driver);
+
+    // 1. 初始化 GPIO41 为下拉输入 (MPU6050 INT 为高电平有效)
+    let mut int_pin = match esp_idf_svc::hal::gpio::PinDriver::input(
+        int_gpio,
+        esp_idf_svc::hal::gpio::Pull::Down,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            error!("Failed to initialize GPIO41 as input: {:#}", e);
+            return;
+        }
+    };
+    if let Err(e) = int_pin.set_interrupt_type(esp_idf_svc::hal::gpio::InterruptType::PosEdge) {
+        error!("Failed to set PosEdge interrupt on GPIO41: {:#}", e);
+        return;
+    }
 
     info!("Initializing MPU6050 6-axis IMU (0x68)...");
     let mut imu = Mpu6050::new(&i2c_bus, MPU6050_I2C_ADDR_DEFAULT);
     if let Err(e) = imu.init(
         AccelScale::Fs8G,
         GyroScale::Fs250Dps,
-        DlpfConfig::Bw10Hz,
-        4, // 采样率分频设为 4 -> 1000 / (1+4) = 200Hz 内部采样率，适配 100Hz 提取
+        DlpfConfig::Bw94Hz, // 94Hz 带宽，延迟仅 2.8ms，抗振动强
+        1, // 采样率分频设为 1 -> 1000 / (1+1) = 500Hz 中断触发率
     ) {
         error!("Failed to init MPU6050: {:#}", e);
         return;
@@ -239,6 +258,27 @@ fn sampler_task(
     if let Err(e) = imu.calibrate_gyro(100) {
         warn!("Gyro calibration warning: {:#}", e);
     }
+
+    // 启用 MPU6050 数据就绪硬件中断
+    if let Err(e) = imu.enable_data_ready_interrupt() {
+        error!("Failed to enable MPU6050 INT: {:#}", e);
+        return;
+    }
+
+    // 2. 初始化任务通知机制 (通过 FreeRTOS Task Notification 接收 ISR 唤醒)
+    let notification = esp_idf_svc::hal::task::notification::Notification::new();
+    let notifier = notification.notifier();
+
+    // SAFETY: Notifier 包含内部原子指针，可在 ISR 中安全向 sampler_task 触发任务通知并触发立即调度
+    unsafe {
+        if let Err(e) = int_pin.subscribe(move || {
+            let _ = notifier.notify_and_yield(core::num::NonZeroU32::new(1).unwrap());
+        }) {
+            error!("Failed to subscribe GPIO41 interrupt: {:#}", e);
+            return;
+        }
+    }
+    let _ = int_pin.enable_interrupt();
 
     info!("Initializing ADS1115 ADC (0x48, A0 & A1 for Linear Displacement Sensors, 200mm)...");
     let mut ads = Ads1115::new(
@@ -254,7 +294,13 @@ fn sampler_task(
         return;
     }
 
-    info!("[Core 0 / Sampler] Started high-priority sampling thread @ {}Hz", SAMPLE_RATE_HZ);
+    // 预触发 ADS1115 启动首次转换流水线
+    let _ = ads.trigger_conversion(ads1115::Channel::Ain0);
+    let mut ads_step = 0u8;
+    let mut last_disp1 = 0.0f32;
+    let mut last_disp2 = 0.0f32;
+
+    info!("[Core 0 / Sampler] Started INT-driven sampling thread on GPIO41 @ {}Hz", SAMPLE_RATE_HZ);
 
     let mut seq = 0u64;
     let start_time = Instant::now();
@@ -262,23 +308,30 @@ fn sampler_task(
     let mut dropped_frames = 0u64;
 
     while running.load(Ordering::Relaxed) {
+        // 阻塞等待来自 MPU6050 (GPIO41) 的硬件中断通知 (带 10ms 超时保护防止失步)
+        if notification.wait(10).is_none() {
+            let _ = int_pin.enable_interrupt();
+            continue;
+        }
+
         let loop_start = Instant::now();
         let dt_s = loop_start.duration_since(last_sample_time).as_secs_f32();
         last_sample_time = loop_start;
 
-        // 1. 读取 MPU6050 并更新互补滤波姿态
+        // 1. 读取 MPU6050 并更新互补滤波姿态 (I2C 读操作自动清除 MPU6050 的 INT 引脚高电平)
         match imu.read_and_update_attitude(dt_s) {
             Ok((data, attitude)) => {
+                // 重新使能 GPIO41 上升沿中断，等待下一次 500Hz 硬件中断
+                let _ = int_pin.enable_interrupt();
+
                 let t_ms = start_time.elapsed().as_millis() as u64;
 
-                // 2. 读取 ADS1115 两个 200mm 线性位移传感器 (A0, A1)
-                let (disp1_mm, disp2_mm) = match ads.read_displacements() {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("ADS1115 read error: {:#}", e);
-                        (0.0, 0.0)
-                    }
-                };
+                // 2. 极速无等待交替采集 ADS1115 两个位移传感器 (总耗时 < 150µs)
+                let (disp1_mm, disp2_mm) = ads.poll_alternating_displacements(
+                    &mut ads_step,
+                    &mut last_disp1,
+                    &mut last_disp2,
+                );
 
                 let timestamp_ns = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -320,14 +373,9 @@ fn sampler_task(
                 seq = seq.wrapping_add(1);
             }
             Err(e) => {
+                let _ = int_pin.enable_interrupt();
                 error!("Failed to read MPU6050: {:#}", e);
             }
-        }
-
-        // 维持 100Hz (10ms) 精确采样周期
-        let elapsed = loop_start.elapsed();
-        if elapsed < SAMPLE_INTERVAL {
-            std::thread::sleep(SAMPLE_INTERVAL - elapsed);
         }
     }
 
@@ -356,47 +404,53 @@ fn logger_task(
     while let Ok(frame) = rx.recv() {
         processed_frames += 1;
 
-        // 1. 检查来自 Web 网页端的控制指令 (开始/停止)
-        {
-            let mut ctrl = record_ctrl.lock().unwrap();
-
-            // Web 请求启动新会话录制
-            if ctrl.request == Some(true) {
-                if has_sd_card && mcap_recorder.is_none() {
-                    if let Some(dir) = create_session_directory("/sdcard") {
-                        part_index = 0;
-                        session_frame_count = 0;
-                        mcap_recorder = create_segment_file(&dir, part_index);
-                        ctrl.current_session = dir.split('/').last().unwrap_or("").to_string();
-                        ctrl.current_part = part_index;
-                        ctrl.is_recording = true;
-                        active_session_dir = Some(dir);
-                        info!("Session started via Web: {}", ctrl.current_session);
-                    } else {
-                        warn!("Cannot start session: failed to create session directory");
+        // 1. 定期检查来自 Web 网页端的控制指令 (每 20 帧即 50ms 检查一次，消除每帧加锁带来的严重互斥争用)
+        if processed_frames % 20 == 0 {
+            if let Ok(mut ctrl) = record_ctrl.try_lock() {
+                // Web 请求启动新会话录制
+                if ctrl.request == Some(true) {
+                    if has_sd_card && mcap_recorder.is_none() {
+                        if let Some(dir) = create_session_directory("/sdcard") {
+                            part_index = 0;
+                            session_frame_count = 0;
+                            mcap_recorder = create_segment_file(&dir, part_index);
+                            if mcap_recorder.is_some() {
+                                ctrl.current_session = dir.split('/').last().unwrap_or("").to_string();
+                                ctrl.current_part = part_index;
+                                ctrl.is_recording = true;
+                                active_session_dir = Some(dir);
+                                info!("Session started via Web: {}", ctrl.current_session);
+                            } else {
+                                error!("Cannot start session: failed to create initial segment file");
+                                ctrl.is_recording = false;
+                            }
+                        } else {
+                            warn!("Cannot start session: failed to create session directory");
+                            ctrl.is_recording = false;
+                        }
                     }
+                    ctrl.request = None;
                 }
-                ctrl.request = None;
-            }
-            // Web 请求停止当前会话录制
-            else if ctrl.request == Some(false) {
-                if let Some((mut rec, _, path)) = mcap_recorder.take() {
-                    info!("Web requested stop: finalizing {} (writing footer)...", path);
-                    if let Err(e) = rec.finish() {
-                        error!("Failed to write MCAP footer: {:#}", e);
-                    } else {
-                        info!("Session finalized successfully with Footer.");
+                // Web 请求停止当前会话录制
+                else if ctrl.request == Some(false) {
+                    if let Some((mut rec, _, path)) = mcap_recorder.take() {
+                        info!("Web requested stop: finalizing {} (writing footer)...", path);
+                        if let Err(e) = rec.finish() {
+                            error!("Failed to write MCAP footer: {:#}", e);
+                        } else {
+                            info!("Session finalized successfully with Footer.");
+                        }
                     }
+                    ctrl.is_recording = false;
+                    ctrl.request = None;
+                    active_session_dir = None;
                 }
-                ctrl.is_recording = false;
-                ctrl.request = None;
-                active_session_dir = None;
-            }
 
-            // 更新帧数和切片信息供 Web 端状态轮询
-            if ctrl.is_recording {
-                ctrl.frames_recorded = session_frame_count;
-                ctrl.current_part = part_index;
+                // 更新帧数和切片信息供 Web 端状态轮询
+                if ctrl.is_recording {
+                    ctrl.frames_recorded = session_frame_count;
+                    ctrl.current_part = part_index;
+                }
             }
         }
 
@@ -407,9 +461,9 @@ fn logger_task(
 
             if let Err(e) = rec.write_message(ch_id, frame.timestamp_ns, &encode_buf[..encoded_len]) {
                 error!("MCAP write error: {:#}", e);
-            } else if session_frame_count % LOG_INTERVAL_FRAMES == 0 {
-                // 每秒强制执行一次 flush (内含 SyncFile::sync_all)，
-                // 确保 FATFS 簇表和文件大小立即物理落盘，拒绝 0 字节！
+            } else if session_frame_count % FLUSH_INTERVAL_FRAMES == 0 {
+                // 每 3 秒 (1200 帧) 物理落盘一次 (内含 SyncFile::sync_all)，
+                // 确保 FATFS 簇表和文件大小物理落盘，避免高频 f_sync 导致 SD 卡闪存写入停顿
                 let _ = rec.flush();
             }
 
@@ -428,11 +482,11 @@ fn logger_task(
             }
         }
 
-        // 3. 仅每 1 秒 (100 帧) 在终端打印一次纯状态摘要 (完全关闭高频串口流)
+        // 3. 仅每 1 秒 (500 帧) 在终端打印一次纯状态摘要 (完全关闭高频串口流)
         if frame.seq % LOG_INTERVAL_FRAMES == 0 {
             let is_rec = mcap_recorder.is_some();
             info!(
-                "[100Hz {}] Seq:{:06} | R:{:+.1}° P:{:+.1}° | D1:{:5.1}mm D2:{:5.1}mm | {:.1}°C",
+                "[500Hz {}] Seq:{:06} | R:{:+.1}° P:{:+.1}° | D1:{:5.1}mm D2:{:5.1}mm | {:.1}°C",
                 if is_rec { "REC" } else { "IDLE" },
                 frame.seq,
                 frame.roll,
@@ -460,7 +514,7 @@ fn main() -> anyhow::Result<()> {
 
     info!("==================================================");
     info!("Starting Monad ESP32-S3 Protobuf Binary Telemetry");
-    info!("Sampling Rate : {} Hz (10 ms period)", SAMPLE_RATE_HZ);
+    info!("Sampling Rate : {} Hz (2.0 ms INT-driven on GPIO41)", SAMPLE_RATE_HZ);
     info!("Data Format   : Google Protobuf (telemetry.SensorReading)");
     info!("Storage Mode  : Pure Incremental Session Directory (session_xxxx)");
     info!("UART Telemetry: OFF (High Performance Mode)");
@@ -469,7 +523,7 @@ fn main() -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
 
     // ==========================================
-    // 0. 初始化系统事件循环、NVS 与 WiFi Web 服务器
+    // 0. 初始化系统事件循环、NVS 与 WiFi 节能管理器
     // ==========================================
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs_partition = EspDefaultNvsPartition::take()?;
@@ -479,32 +533,25 @@ fn main() -> anyhow::Result<()> {
     let initial_password = auth_store.get_password();
     let auth_shared = Arc::new(Mutex::new(auth_store));
 
-    // 启动 WiFi SoftAP (初次无密码开放模式，用户在 Web 注册密码后自动更新为 WPA2)
-    let wifi = match init_wifi_ap(
+    // 初始化 WiFi 底层驱动 (按需激活模式)
+    let wifi = init_wifi_ap(
         peripherals.modem,
         sys_loop,
         nvs_partition,
         initial_password.as_deref(),
-    ) {
-        Ok(w) => Some(w),
-        Err(e) => {
-            warn!("Failed to start WiFi SoftAP: {:#}", e);
-            None
-        }
-    };
-    let wifi_shared = Arc::new(Mutex::new(wifi));
+    )?;
 
     // 录制状态控制器 (在 Web 端与后台落盘线程之间共享)
     let record_ctrl = Arc::new(Mutex::new(RecordControl::default()));
 
-    // 启动嵌入式 Web 文件服务器 (监听 80 端口，提供注册、多语言切换、启停控制和 SD 卡切片下载)
-    let _web_server = match start_web_server(auth_shared, wifi_shared, record_ctrl.clone()) {
-        Ok(server) => Some(server),
-        Err(e) => {
-            warn!("Failed to start Web server: {:#}", e);
-            None
-        }
-    };
+    // 创建活动跟踪器 (用于 Web 端与 WiFi 监控线程之间的轻量原子同步)
+    let tracker = ActivityTracker::new();
+
+    // 配置 GPIO0 (板载 BOOT 键) 为带上拉输入
+    let boot_pin = esp_idf_svc::hal::gpio::PinDriver::input(
+        peripherals.pins.gpio0,
+        esp_idf_svc::hal::gpio::Pull::Up,
+    )?;
 
     // ==========================================
     // 1. 初始化硬件外设 (I2C 总线与引脚)
@@ -584,11 +631,66 @@ fn main() -> anyhow::Result<()> {
             }
         })?;
 
-    // 启动 Core 1: 消费与落盘线程 (分配 24KB 栈，彻底消灭 SDMMC/FATFS 驱动栈溢出)
+    // 启动后台 WiFi 节能与 BOOT 按键监控任务 (独占管理 WifiManager 生命周期)
+    let wifi_monitor_running = running.clone();
+    let wifi_record_ctrl = record_ctrl.clone();
+    let wifi_monitor_handle = std::thread::Builder::new()
+        .name("wifi_mon".to_string())
+        .stack_size(4096)
+        .spawn(move || {
+            let mut pressed_ticks: u32 = 0;
+            let mut tick_counter: u32 = 0;
+
+            let mut wifi_mgr = WifiManager::new(
+                wifi,
+                auth_shared,
+                wifi_record_ctrl,
+                tracker,
+                WIFI_TIMEOUT_SECS,
+            );
+
+            // 根据配置决定开机是否立即启动 WiFi (启动后开始 60 秒无操作倒计时)
+            if WIFI_START_ON_BOOT {
+                if let Err(e) = wifi_mgr.start() {
+                    warn!("Initial WiFi AP start failed: {:#}", e);
+                }
+            }
+
+            while wifi_monitor_running.load(Ordering::Relaxed) {
+                // 1. 每 25ms 轮询检测 GPIO0 (板载 BOOT 键)
+                if boot_pin.is_low() {
+                    pressed_ticks = pressed_ticks.saturating_add(1);
+                } else {
+                    // 按键释放时判断按压时长 (50ms ~ 3s 为有效单次点击)
+                    if pressed_ticks >= 2 && pressed_ticks <= 120 {
+                        info!("🔘 [Button] BOOT button (GPIO0) clicked! Toggling WiFi AP state...");
+                        if let Err(e) = wifi_mgr.toggle() {
+                            warn!("Failed to toggle WiFi AP: {:#}", e);
+                        }
+                    }
+                    pressed_ticks = 0;
+                }
+
+                // 2. 每 500ms (20 个 tick) 检查一次活动超时与关闭请求
+                tick_counter = tick_counter.wrapping_add(1);
+                if tick_counter % 20 == 0 {
+                    if let Err(e) = wifi_mgr.check_and_handle() {
+                        warn!("Error handling WiFi manager timeout: {:#}", e);
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            // 线程退出时确保 WiFi AP 射频安全切断
+            let _ = wifi_mgr.stop();
+        })?;
+
+    // 启动 Core 1: 消费与落盘线程 (分配 24KB 栈，优先级提升至 10 以高优先级消耗数据队列)
     let consumer_cfg = ThreadSpawnConfiguration {
         name: Some(CStr::from_bytes_with_nul(b"logger\0").unwrap()),
         stack_size: 24576,
-        priority: 5,
+        priority: 10,
         pin_to_core: Some(Core::Core1),
         ..Default::default()
     };
@@ -608,8 +710,9 @@ fn main() -> anyhow::Result<()> {
     };
     producer_cfg.set()?;
     let sampler_running = running.clone();
+    let sampler_gpio41 = peripherals.pins.gpio41;
     let sampler_handle = std::thread::spawn(move || {
-        sampler_task(i2c_driver, tx, sampler_running);
+        sampler_task(i2c_driver, sampler_gpio41, tx, sampler_running);
     });
 
     info!("==================================================");
@@ -618,9 +721,10 @@ fn main() -> anyhow::Result<()> {
     info!("Press Enter or send 'q' in serial console to stop & write MCAP footer.");
     info!("==================================================");
 
-    // 主线程等待两工作线程完成
+    // 主线程等待各工作线程完成
     let _ = sampler_handle.join();
     let _ = logger_handle.join();
+    let _ = wifi_monitor_handle.join();
 
     info!("All dual-core tasks completed cleanly. Exiting application.");
     Ok(())
