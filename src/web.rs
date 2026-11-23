@@ -23,7 +23,8 @@ pub const AP_SSID: &str = "Monad-ESP32S3";
 
 /// 户外移动采集低功耗配置
 pub const WIFI_TIMEOUT_SECS: u64 = 60; // 无 Web 操作 60 秒 (1分钟) 自动关闭 WiFi AP 射频
-pub const WIFI_START_ON_BOOT: bool = true; // 开机默认启动 WiFi AP (60秒倒计时)
+
+// WiFi AP / HTTP 服务器开机默认关闭，仅由双击 GPIO42 按键手动开启
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
@@ -41,10 +42,8 @@ pub struct RecordControl {
     pub request: Option<bool>,
     /// 当前是否正在录制
     pub is_recording: bool,
-    /// 当前会话目录 (如 "session_0001")
+    /// 当前会话文件 (如 "session_0001.mcap")
     pub current_session: String,
-    /// 当前切片序号
-    pub current_part: u32,
     /// 本次会话已录制帧数
     pub frames_recorded: u64,
 }
@@ -55,7 +54,6 @@ impl Default for RecordControl {
             request: None,
             is_recording: false,
             current_session: String::new(),
-            current_part: 0,
             frames_recorded: 0,
         }
     }
@@ -112,6 +110,14 @@ impl AuthStore {
             .context("Failed to store password into NVS")?;
         self.cached_password = Some(trimmed.to_string());
         info!("User 'user' registered successfully. Credentials committed to NVS.");
+        Ok(())
+    }
+
+    /// 清除密码，恢复为未配置状态 (Open Mode)
+    pub fn clear_password(&mut self) -> Result<()> {
+        let _ = self.nvs.remove("password");
+        self.cached_password = None;
+        info!("User password cleared from NVS. System reset to open mode.");
         Ok(())
     }
 
@@ -387,7 +393,7 @@ impl WifiManager {
         info!("==================================================");
         info!("💤 [PowerSave] WiFi AP & Web Server DEACTIVATED.");
         info!("RF radio is OFF. Device in ultra-low-power recording mode.");
-        info!("Press BOOT button (GPIO0) anytime to re-activate WiFi.");
+        info!("Double-click the GPIO42 button anytime to re-activate WiFi.");
         info!("==================================================");
         Ok(())
     }
@@ -405,6 +411,24 @@ impl WifiManager {
     pub fn reconfigure_password(&mut self, password: &str) -> Result<()> {
         configure_ap(&mut self.wifi, Some(password))?;
         info!("WiFi AP reconfigured with WPA2 password: {}", password);
+        Ok(())
+    }
+
+    /// 重置密码并恢复为免密开放模式 (供长按 5 秒按键调用)
+    pub fn reset_password_and_open(&mut self) -> Result<()> {
+        info!("Resetting password to Open Mode (5-second button press)...");
+        if let Ok(mut auth) = self.auth_store.lock() {
+            let _ = auth.clear_password();
+        }
+        configure_ap(&mut self.wifi, None)?;
+        if !self.is_active {
+            self.start()?;
+        }
+        self.tracker.touch();
+        info!("==================================================");
+        info!("🔑 Password reset complete. WiFi AP is now OPEN ('{}') without password.", AP_SSID);
+        info!("Connect to WiFi and visit http://192.168.71.1 to set a new password.");
+        info!("==================================================");
         Ok(())
     }
 
@@ -598,8 +622,8 @@ pub fn start_web_server(
         let ctrl = ctrl_for_status.lock().unwrap();
         let remaining_s = tracker_for_status.remaining_secs(timeout_secs);
         let json = format!(
-            r#"{{"recording":{},"session":"{}","part":{},"frames":{},"wifi_remaining_s":{},"wifi_timeout_s":{}}}"#,
-            ctrl.is_recording, ctrl.current_session, ctrl.current_part, ctrl.frames_recorded,
+            r#"{{"recording":{},"session":"{}","frames":{},"wifi_remaining_s":{},"wifi_timeout_s":{}}}"#,
+            ctrl.is_recording, ctrl.current_session, ctrl.frames_recorded,
             remaining_s, timeout_secs
         );
 
@@ -643,7 +667,7 @@ pub fn start_web_server(
 
         let decoded_rel = url_decode(rel_path);
 
-        if decoded_rel.contains("..") || decoded_rel.starts_with('/') {
+        if !is_session_file_name(&decoded_rel) {
             return send_html_response(req, 403, "Forbidden", "<h3>非法文件路径访问！</h3>");
         }
 
@@ -679,6 +703,59 @@ pub fn start_web_server(
         }
 
         Ok(())
+    })?;
+
+    // ==========================================
+    // 路由 8: POST /api/delete?file=session_0001.mcap (删除指定的录制文件)
+    // ==========================================
+    let auth_for_delete = auth_store.clone();
+    let ctrl_for_delete = record_ctrl.clone();
+    let tracker_for_delete = tracker.clone();
+    server.fn_handler::<anyhow::Error, _>("/api/delete", Method::Post, move |req| {
+        tracker_for_delete.touch();
+        let auth = auth_for_delete.lock().unwrap();
+        if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
+            return send_unauthorized_response(req);
+        }
+        drop(auth);
+
+        let file_param = req
+            .uri()
+            .split_once("file=")
+            .map(|(_, f)| f.split('&').next().unwrap_or("").to_string());
+
+        let Some(file_name) = file_param else {
+            return send_json_response(req, 400, r#"{"status":"error","message":"missing file"}"#);
+        };
+
+        let file_name = url_decode(&file_name);
+        if !is_session_file_name(&file_name) {
+            return send_json_response(req, 403, r#"{"status":"error","message":"invalid file"}"#);
+        }
+
+        // 正在录制的文件不能删除，否则会破坏当前 MCAP 写入
+        {
+            let ctrl = ctrl_for_delete.lock().unwrap();
+            if ctrl.is_recording && ctrl.current_session == file_name {
+                return send_json_response(
+                    req,
+                    409,
+                    r#"{"status":"error","message":"cannot delete active recording"}"#,
+                );
+            }
+        }
+
+        let full_path = format!("/sdcard/{}", file_name);
+        match std::fs::remove_file(&full_path) {
+            Ok(()) => {
+                info!("Deleted recording file: {}", full_path);
+                send_json_response(req, 200, r#"{"status":"ok","message":"file deleted"}"#)
+            }
+            Err(e) => {
+                warn!("Failed to delete {}: {:#}", full_path, e);
+                send_json_response(req, 500, r#"{"status":"error","message":"delete failed"}"#)
+            }
+        }
     })?;
 
     info!("HTTP server listening on port 80");
@@ -754,6 +831,18 @@ fn url_decode(s: &str) -> String {
         }
     }
     result
+}
+
+/// 仅允许访问 SD 卡根目录下形如 session_0001.mcap 的录制文件，防止路径穿越
+fn is_session_file_name(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix("session_")
+        .and_then(|s| s.strip_suffix(".mcap"))
+    else {
+        return false;
+    };
+
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 渲染初次注册设置页面
@@ -894,73 +983,50 @@ impl<'a, W: EmbedWrite> std::fmt::Write for RespWriter<'a, W> {
     }
 }
 
-/// 流式遍历 SD 卡目录并直接写入 HTTP 响应流 (彻底消灭几十KB大字符串堆分配)
+/// 流式遍历 SD 卡根目录下的 session_XXXX.mcap 文件并直接写入 HTTP 响应流 (彻底消灭几十KB大字符串堆分配)
 fn stream_file_list<W: EmbedWrite>(writer: &mut W) -> anyhow::Result<()> {
     use std::fmt::Write as FmtWrite;
     let mut w = RespWriter { writer };
 
-    let mut session_names: Vec<String> = Vec::new();
+    let mut session_files: Vec<(String, u64)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sdcard") {
         for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() {
-                    if let Ok(name) = entry.file_name().into_string() {
-                        if name.starts_with("session_") {
-                            session_names.push(name);
-                        }
-                    }
-                }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_session_file_name(&name) {
+                continue;
             }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            session_files.push((name, len));
         }
     }
 
-    if session_names.is_empty() {
+    if session_files.is_empty() {
         w.writer
             .write_all("<div class='empty-card i18n-no-files'>当前 SD 卡暂无录制文件。</div>".as_bytes())
             .map_err(|e| anyhow!("Failed to write empty card: {:?}", e))?;
         return Ok(());
     }
 
-    session_names.sort();
+    session_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for s_name in session_names {
+    w.writer
+        .write_all("<div class='session-box'><h3>📁 <span class='i18n-session'>录制文件</span></h3><ul class='file-list'>".as_bytes())
+        .map_err(|e| anyhow!("Failed to write session header: {:?}", e))?;
+
+    for (fname, flen) in session_files {
+        let size_str = format_size(flen);
         write!(
             w,
-            "<div class='session-box'><h3>📁 <span class='i18n-session'>会话目录</span>: {}</h3><ul class='file-list'>",
-            s_name
-        ).map_err(|e| anyhow!("Failed to write session header: {:?}", e))?;
-
-        let dir_path = format!("/sdcard/{}", s_name);
-        let mut file_entries = Vec::new();
-
-        if let Ok(sub_entries) = std::fs::read_dir(&dir_path) {
-            for f in sub_entries.flatten() {
-                let fname = f.file_name().into_string().unwrap_or_default();
-                let flen = f.metadata().map(|m| m.len()).unwrap_or(0);
-                file_entries.push((fname, flen));
-            }
-        }
-
-        if file_entries.is_empty() {
-            w.writer
-                .write_all("<li class='empty i18n-empty-folder'>(空目录)</li>".as_bytes())
-                .map_err(|e| anyhow!("Failed to write empty folder: {:?}", e))?;
-        } else {
-            file_entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (fname, flen) in file_entries {
-                let size_str = format_size(flen);
-                write!(
-                    w,
-                    r#"<li><span class='fname'>📄 {}</span><span class='fsize'>{}</span><a class='dl-btn' href='/download?file={}/{}'><span class='i18n-dl'>⬇️ 下载</span></a></li>"#,
-                    fname, size_str, s_name, fname
-                ).map_err(|e| anyhow!("Failed to write file row: {:?}", e))?;
-            }
-        }
-
-        w.writer
-            .write_all(b"</ul></div>")
-            .map_err(|e| anyhow!("Failed to close session box: {:?}", e))?;
+            r#"<li><span class='fname'>📄 {}</span><span class='fsize'>{}</span><span class='file-actions'><a class='dl-btn' href='/download?file={}'><span class='i18n-dl'>⬇️ 下载</span></a><button class='del-btn' type='button' data-file='{}' onclick="deleteFile(event, '{}')"><span class='i18n-del'>🗑️ 删除</span></button></span></li>"#,
+            fname, size_str, fname, fname, fname
+        ).map_err(|e| anyhow!("Failed to write file row: {:?}", e))?;
     }
+
+    w.writer
+        .write_all(b"</ul></div>")
+        .map_err(|e| anyhow!("Failed to close session box: {:?}", e))?;
 
     Ok(())
 }
@@ -1040,8 +1106,12 @@ const DASHBOARD_HEAD: &str = r#"<!DOCTYPE html>
     .file-list li:last-child { border-bottom: none; }
     .fname { font-family: monospace; font-size: 14px; color: #2c3e50; }
     .fsize { color: #888; font-size: 13px; margin: 0 15px; }
+    .file-actions { display: flex; gap: 8px; }
     .dl-btn { background: #2980b9; color: white; text-decoration: none; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; }
     .dl-btn:hover { background: #1f618d; }
+    .del-btn { background: #e74c3c; color: white; border: none; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .del-btn:hover { background: #c0392b; }
+    .del-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .empty { color: #999; font-style: italic; padding: 10px 0; }
     .empty-card { background: white; padding: 40px; text-align: center; color: #888; border-radius: 12px; }
   </style>
@@ -1066,7 +1136,7 @@ const DASHBOARD_HEAD: &str = r#"<!DOCTYPE html>
         <div>
           <strong id='txt-wifi-title'>户外低功耗节能模式</strong>
           <div class='power-hint' id='txt-wifi-hint'>
-            WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>60</span> 秒后自动切断以节省电量。按主板 <strong>BOOT</strong> 键可重新唤醒。
+            WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>60</span> 秒后自动切断以节省电量。双击 <strong>GPIO42</strong> 按键可重新唤醒。
           </div>
         </div>
       </div>
@@ -1089,7 +1159,7 @@ const DASHBOARD_HEAD: &str = r#"<!DOCTYPE html>
     </div>
 
     <div class='tip-box' id='txt-tip'>
-      💡 <strong>PlotJuggler 提示</strong>：下载同一会话目录下的所有 <code>part_*.mcap</code>，并在 PlotJuggler 中全选载入，即可自动合并为一条完整连续波形！
+      💡 <strong>PlotJuggler 提示</strong>：下载 <code>session_xxxx.mcap</code> 文件后，直接拖入 PlotJuggler 即可绘制完整连续波形！
     </div>
 
     <div id='files-container'>
@@ -1108,13 +1178,18 @@ const DASHBOARD_TAIL: &str = r#"    </div>
         btn_start: "开始录制",
         btn_stop: "停止录制 (写Footer)",
         wifi_title: "户外低功耗节能模式",
-        wifi_hint: "WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>--</span> 秒后自动切断以节省电量。按主板 <strong>BOOT</strong> 键可重新唤醒。",
+        wifi_hint: "WiFi 射频将在无操作 <span id='wifi-countdown' class='countdown'>--</span> 秒后自动切断以节省电量。双击 <strong>GPIO42</strong> 按键可重新唤醒。",
         btn_wifi_off: "立即关闭 WiFi 省电",
-        confirm_wifi_off: "确定要立即切断 WiFi AP 射频进入省电模式吗？\n\n录制不受影响。下次需要查看或导出数据时，请按板载 BOOT 键重新开启 WiFi。",
-        wifi_off_alert: "WiFi AP 正在切断射频进入极低功耗模式。\n\n下次需要使用时，请按开发板上的 BOOT 键重新唤醒 WiFi！",
-        tip: "💡 <strong>PlotJuggler 提示</strong>：下载同一会话目录下的所有 <code>part_*.mcap</code>，并在 PlotJuggler 中全选载入，即可自动合并为一条完整连续波形！",
-        session_prefix: "会话目录",
+        confirm_wifi_off: "确定要立即切断 WiFi AP 射频进入省电模式吗？\n\n录制不受影响。下次需要查看或导出数据时，请双击 GPIO42 按键重新开启 WiFi。",
+        wifi_off_alert: "WiFi AP 正在切断射频进入极低功耗模式。\n\n下次需要使用时，请双击 GPIO42 按键重新唤醒 WiFi！",
+        tip: "💡 <strong>PlotJuggler 提示</strong>：下载 <code>session_xxxx.mcap</code> 文件后，直接拖入 PlotJuggler 即可绘制完整连续波形！",
+        session_prefix: "录制文件",
         dl: "⬇️ 下载",
+        del: "🗑️ 删除",
+        confirm_delete: "确定要删除这个录制文件吗？此操作不可恢复！",
+        delete_ok: "文件已删除",
+        delete_fail: "删除失败",
+        delete_active: "正在录制的文件不能删除，请先停止录制。",
         no_files: "当前 SD 卡暂无录制文件。",
         empty_folder: "(空目录)",
         confirm_stop: "确定要停止当前录制？"
@@ -1127,13 +1202,18 @@ const DASHBOARD_TAIL: &str = r#"    </div>
         btn_start: "Start Recording",
         btn_stop: "Stop & Finalize",
         wifi_title: "Outdoor Low-Power Mode",
-        wifi_hint: "WiFi RF auto-shuts down after <span id='wifi-countdown' class='countdown'>--</span>s of inactivity to save battery. Press <strong>BOOT</strong> on board to wake.",
+        wifi_hint: "WiFi RF auto-shuts down after <span id='wifi-countdown' class='countdown'>--</span>s of inactivity to save battery. Double-click the <strong>GPIO42</strong> button to wake.",
         btn_wifi_off: "Turn Off WiFi (Save Power)",
-        confirm_wifi_off: "Turn off WiFi AP now?\n\nRecording will continue uninterrupted. Press BOOT button on the board anytime to re-enable WiFi.",
-        wifi_off_alert: "WiFi AP is shutting down for ultra-low-power mode.\n\nPress on-board BOOT button anytime to reconnect!",
-        tip: "💡 <strong>PlotJuggler Tip</strong>: Select all <code>part_*.mcap</code> files in the session folder to merge into one continuous waveform!",
-        session_prefix: "Session Folder",
+        confirm_wifi_off: "Turn off WiFi AP now?\n\nRecording will continue uninterrupted. Double-click the GPIO42 button anytime to re-enable WiFi.",
+        wifi_off_alert: "WiFi AP is shutting down for ultra-low-power mode.\n\nDouble-click the GPIO42 button anytime to reconnect!",
+        tip: "💡 <strong>PlotJuggler Tip</strong>: Download the <code>session_xxxx.mcap</code> file and open it directly in PlotJuggler to see the full waveform!",
+        session_prefix: "Session File",
         dl: "⬇️ Download",
+        del: "🗑️ Delete",
+        confirm_delete: "Delete this recording? This cannot be undone!",
+        delete_ok: "File deleted",
+        delete_fail: "Failed to delete file",
+        delete_active: "Cannot delete the file being recorded. Stop recording first.",
         no_files: "No recorded files found on SD card.",
         empty_folder: "(Empty folder)",
         confirm_stop: "Stop current recording?"
@@ -1146,13 +1226,18 @@ const DASHBOARD_TAIL: &str = r#"    </div>
         btn_start: "録画開始",
         btn_stop: "録画停止 (フッター保存)",
         wifi_title: "屋外低消費電力モード",
-        wifi_hint: "省電力のため、Web操作なし<span id='wifi-countdown' class='countdown'>--</span>秒後にWiFi RFが自動停止します。基板の<strong>BOOT</strong>ボタンで再起動できます。",
+        wifi_hint: "省電力のため、Web操作なし<span id='wifi-countdown' class='countdown'>--</span>秒後にWiFi RFが自動停止します。<strong>GPIO42</strong>ボタンをダブルクリックで再起動できます。",
         btn_wifi_off: "今すぐWiFiをOFF (節電)",
-        confirm_wifi_off: "今すぐWiFi APを停止しますか？\n\n記録は継続されます。再接続時は基板のBOOTボタンを押してください。",
-        wifi_off_alert: "WiFi APを停止し省電力モードに入ります。\n\n次回接続時は基板のBOOTボタンを押してください！",
-        tip: "💡 <strong>PlotJugglerのヒント</strong>：セッション内の全 <code>part_*.mcap</code> を同時に読み込むと、1本の連続した波形として自動結合されます！",
-        session_prefix: "セッションフォルダ",
+        confirm_wifi_off: "今すぐWiFi APを停止しますか？\n\n記録は継続されます。再接続時はGPIO42ボタンをダブルクリックしてください。",
+        wifi_off_alert: "WiFi APを停止し省電力モードに入ります。\n\n次回接続時はGPIO42ボタンをダブルクリックしてください！",
+        tip: "💡 <strong>PlotJugglerのヒント</strong>：<code>session_xxxx.mcap</code> をダウンロードし、PlotJuggler に直接読み込めば完全な波形が表示されます！",
+        session_prefix: "セッションファイル",
         dl: "⬇️ ダウンロード",
+        del: "🗑️ 削除",
+        confirm_delete: "この録画ファイルを削除しますか？この操作は取り消せません！",
+        delete_ok: "ファイルを削除しました",
+        delete_fail: "削除に失敗しました",
+        delete_active: "録画中のファイルは削除できません。先に録画を停止してください。",
         no_files: "SDカードに録画ファイルがありません。",
         empty_folder: "(空のフォルダ)",
         confirm_stop: "記録を停止？"
@@ -1179,6 +1264,7 @@ const DASHBOARD_TAIL: &str = r#"    </div>
       document.getElementById('txt-tip').innerHTML = t.tip;
       document.querySelectorAll('.i18n-session').forEach(e => e.innerText = t.session_prefix);
       document.querySelectorAll('.i18n-dl').forEach(e => e.innerText = t.dl);
+      document.querySelectorAll('.i18n-del').forEach(e => e.innerText = t.del);
       document.querySelectorAll('.i18n-no-files').forEach(e => e.innerText = t.no_files);
       document.querySelectorAll('.i18n-empty-folder').forEach(e => e.innerText = t.empty_folder);
       updateStatusBadge();
@@ -1224,8 +1310,28 @@ const DASHBOARD_TAIL: &str = r#"    </div>
             if (cd) cd.innerText = data.wifi_remaining_s;
           }
           updateStatusBadge();
+          document.querySelectorAll('.del-btn').forEach(b => {
+            b.disabled = isRecordingGlobal && b.dataset.file === sessionNameGlobal;
+          });
         }
       } catch (e) {}
+    }
+
+    async function deleteFile(event, fileName) {
+      const t = i18n[currentLang];
+      if (!confirm(`${t.confirm_delete}\n\n${fileName}`)) return;
+      try {
+        const res = await fetch('/api/delete?file=' + encodeURIComponent(fileName), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          alert(`${t.delete_ok}: ${fileName}`);
+          location.reload();
+          return;
+        }
+        alert(data.message === 'cannot delete active recording' ? t.delete_active : (data.message || t.delete_fail));
+      } catch (e) {
+        alert(t.delete_fail + ': ' + e);
+      }
     }
 
     async function turnOffWifi() {

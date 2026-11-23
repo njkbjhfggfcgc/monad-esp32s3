@@ -215,7 +215,8 @@ impl<'a, 'd> Mpu6050<'a, 'd> {
         // 3. 唤醒并设置时钟源为 PLL with X Gyro (0x01)
         self.write_reg(REG_PWR_MGMT_1, 0x01)
             .context("failed to wake MPU6050 and set clock")?;
-        sleep(Duration::from_millis(10));
+        // 关键：给陀螺仪驱动和内部 PLL 充足的时间完成振荡起振与时钟锁定 (至少 60ms)
+        sleep(Duration::from_millis(60));
 
         // 4. 使能全部轴 (PWR_MGMT_2 = 0x00)
         self.write_reg(REG_PWR_MGMT_2, 0x00)
@@ -237,12 +238,11 @@ impl<'a, 'd> Mpu6050<'a, 'd> {
         self.write_reg(REG_ACCEL_CONFIG, accel_scale.reg_value())
             .context("failed to set accel range")?;
 
-        // 9. 禁用 FIFO 与从机 I2C 中断
+        // 9. 禁用 FIFO 与从机 I2C 中断，确保 AUX 旁路关闭 (切勿配置 0x02 以免将主总线与浮空的 AUX 导通)
         let _ = self.write_reg(REG_FIFO_EN, 0x00);
         let _ = self.write_reg(REG_INT_ENABLE, 0x00);
         let _ = self.write_reg(REG_USER_CTRL, 0x00);
-        // 配置 INT 引脚旁路模式 (以防将来使用)
-        let _ = self.write_reg(REG_INT_PIN_CFG, 0x02);
+        let _ = self.write_reg(REG_INT_PIN_CFG, 0x00);
 
         self.accel_scale = accel_scale;
         self.gyro_scale = gyro_scale;
@@ -258,14 +258,32 @@ impl<'a, 'd> Mpu6050<'a, 'd> {
     /// 启用硬件数据就绪中断 (Data Ready Interrupt)
     /// 配置 INT 引脚为推挽输出、高电平有效、电平锁存、并在读取数据后自动清除
     pub fn enable_data_ready_interrupt(&mut self) -> Result<()> {
-        // 0x30: Active High, Push-Pull, Latch until cleared, Clear on any read (INT_RD_CLEAR = 1)
-        self.write_reg(REG_INT_PIN_CFG, 0x30)
-            .context("failed to configure INT_PIN_CFG")?;
-        // 0x01: DATA_RDY_EN (bit 0)
-        self.write_reg(REG_INT_ENABLE, 0x01)
-            .context("failed to enable DATA_RDY_INT")?;
-        info!("MPU6050 data ready interrupt enabled (Active High, Latch, Auto-clear on read)");
-        Ok(())
+        sleep(Duration::from_millis(10));
+        let mut last_err = None;
+
+        for attempt in 1..=3 {
+            // 0x10: Active High, Push-Pull, 50µs 脉冲模式 (LATCH_INT_EN = 0, 自动归零避免电平锁死), Clear on any read (INT_RD_CLEAR = 1)
+            let res = self.write_reg(REG_INT_PIN_CFG, 0x10)
+                .context("failed to configure INT_PIN_CFG")
+                .and_then(|_| {
+                    self.write_reg(REG_INT_ENABLE, 0x01)
+                        .context("failed to enable DATA_RDY_INT")
+                });
+
+            match res {
+                Ok(_) => {
+                    info!("MPU6050 data ready interrupt enabled (Active High, 50µs Pulse, Auto-clear on read)");
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("Attempt {}/3 to enable MPU6050 interrupt failed: {:#}", attempt, e);
+                    last_err = Some(e);
+                    sleep(Duration::from_millis(20));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("Failed to enable MPU6050 interrupt after 3 retries")))
     }
 
     /// 读取 WHO_AM_I 寄存器
@@ -279,26 +297,48 @@ impl<'a, 'd> Mpu6050<'a, 'd> {
         info!("Calibrating gyro offsets (keep device still)...");
         let mut sum = [0.0f32; 3];
         let sensitivity = self.gyro_scale.sensitivity();
+        let mut valid_samples = 0usize;
+
+        // 预热 20ms 等待前置采样稳定
+        sleep(Duration::from_millis(20));
 
         for i in 0..samples {
-            let raw = self.read_raw().context("calibration read failed")?;
-            sum[0] += (raw.gyro_raw[0] as f32) / sensitivity;
-            sum[1] += (raw.gyro_raw[1] as f32) / sensitivity;
-            sum[2] += (raw.gyro_raw[2] as f32) / sensitivity;
+            // 对每个采样尝试读取，如果单次失败支持重试 1 次
+            let raw_res = self.read_raw().or_else(|_| {
+                sleep(Duration::from_millis(5));
+                self.read_raw()
+            });
+
+            match raw_res {
+                Ok(raw) => {
+                    sum[0] += (raw.gyro_raw[0] as f32) / sensitivity;
+                    sum[1] += (raw.gyro_raw[1] as f32) / sensitivity;
+                    sum[2] += (raw.gyro_raw[2] as f32) / sensitivity;
+                    valid_samples += 1;
+                }
+                Err(e) => {
+                    log::warn!("Calibration sample #{}/{} skipped due to I2C error: {:#}", i + 1, samples, e);
+                }
+            }
             sleep(Duration::from_millis(10));
             if (i + 1) % 50 == 0 {
                 info!("Calibration progress: {}/{}", i + 1, samples);
             }
         }
 
-        let n = samples as f32;
-        self.gyro_offset_dps = [sum[0] / n, sum[1] / n, sum[2] / n];
-        info!(
-            "Gyro calibration complete. Offsets: X={:.2}°/s, Y={:.2}°/s, Z={:.2}°/s",
-            self.gyro_offset_dps[0], self.gyro_offset_dps[1], self.gyro_offset_dps[2]
-        );
-
-        Ok(())
+        if valid_samples > 0 {
+            let n = valid_samples as f32;
+            self.gyro_offset_dps = [sum[0] / n, sum[1] / n, sum[2] / n];
+            info!(
+                "Gyro calibration complete ({} samples). Offsets: X={:.2}°/s, Y={:.2}°/s, Z={:.2}°/s",
+                valid_samples, self.gyro_offset_dps[0], self.gyro_offset_dps[1], self.gyro_offset_dps[2]
+            );
+            Ok(())
+        } else {
+            self.gyro_offset_dps = [0.0, 0.0, 0.0];
+            log::warn!("Gyro calibration could not obtain valid samples; offsets reset to zero.");
+            Ok(())
+        }
     }
 
     /// 连续突发读取 14 字节原始数据
