@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -26,20 +26,24 @@ use mcap::Compression;
 /// cost of a slightly larger file.
 pub const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024;
 
-/// A wrapper around `File` that calls `sync_all` on every `flush`,
+/// A wrapper around `BufWriter<File>` that calls `sync_all` on every `flush`,
 /// ensuring data and directory entries (filesize, FAT clusters) are
-/// immediately committed to the physical SD card media.
+/// immediately committed to the physical SD card media, while aggregating
+/// small writes into 4KB aligned blocks to eliminate FatFS write overhead.
 pub struct SyncFile {
-    inner: File,
+    inner: BufWriter<File>,
 }
 
 impl SyncFile {
     pub fn new(file: File) -> Self {
-        Self { inner: file }
+        Self {
+            inner: BufWriter::with_capacity(4096, file),
+        }
     }
 
-    pub fn into_inner(self) -> File {
-        self.inner
+    pub fn into_inner(mut self) -> File {
+        let _ = self.inner.flush();
+        self.inner.into_parts().0
     }
 }
 
@@ -51,7 +55,7 @@ impl Write for SyncFile {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()?;
         // 关键：强制更新 FATFS 文件大小与簇表，防止断电导致 0 字节
-        self.inner.sync_all()
+        self.inner.get_ref().sync_all()
     }
 }
 
@@ -72,6 +76,13 @@ pub fn streaming_options(chunk_size: u64) -> WriteOptions {
         .compression(None)
         .chunk_size(Some(chunk_size))
         .use_chunks(true)
+        // 关键：关闭 CRC 计算，彻底消灭 CountingCrcWriter 内部 32KB 批处理缓冲区导致的 OOM (13312 字节分配失败)
+        .calculate_chunk_crcs(false)
+        .calculate_data_section_crc(false)
+        .calculate_summary_section_crc(false)
+        .calculate_attachment_crcs(false)
+        // 关键：关闭单消息索引，消除 500Hz 采样下每秒数百条索引导致的堆内存暴涨
+        .emit_message_indexes(false)
 }
 
 /// Creates options for a recording without chunks.
@@ -85,6 +96,11 @@ pub fn unchunked_options() -> WriteOptions {
         .library(concat!("monad-esp32s3 ", env!("CARGO_PKG_VERSION")))
         .compression(None)
         .use_chunks(false)
+        .calculate_chunk_crcs(false)
+        .calculate_data_section_crc(false)
+        .calculate_summary_section_crc(false)
+        .calculate_attachment_crcs(false)
+        .emit_message_indexes(false)
 }
 
 /// An MCAP file that is written incrementally.

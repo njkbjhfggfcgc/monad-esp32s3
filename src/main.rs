@@ -19,24 +19,28 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use log::{error, info, warn};
 
 mod ads1115;
+mod ble_config;
 mod button;
 mod mcap;
+mod mdns;
 mod mpu6050;
 mod sdcard;
 mod web;
 
 use ads1115::{Ads1115, DataRate, PgaGain, ADS1115_I2C_ADDR_GND};
+use ble_config::BleConfigServer;
 use mcap::{McapRecorder, SyncFile};
 use mpu6050::{AccelScale, DlpfConfig, GyroScale, Mpu6050, MPU6050_I2C_ADDR_DEFAULT};
 use sdcard::SdCard;
 use web::{
-    init_wifi_ap, ActivityTracker, AuthStore, RecordControl, WifiManager, WIFI_TIMEOUT_SECS,
+    init_wifi, ActivityTracker, AuthStore, RecordControl, WifiManager, WifiMode,
+    WIFI_TIMEOUT_SECS,
 };
 
 /// 采样与系统时序配置
 pub const SAMPLE_RATE_HZ: u32 = 500; // 500 Hz 硬件中断触发极速硬实时采样
 pub const SAMPLE_INTERVAL: Duration = Duration::from_micros(2000); // 2.0 ms (2000 µs) 周期
-pub const QUEUE_CAPACITY: usize = 1024; // 队列容量 (在 500Hz 下提供 2.05 秒抗物理抖动缓冲)
+pub const QUEUE_CAPACITY: usize = 512; // 队列容量 (在 500Hz 下提供 1.02 秒抗物理抖动缓冲，立省 32KB 片上堆内存)
 pub const LOG_INTERVAL_FRAMES: u64 = 500; // 每 500 帧 (1 秒) 输出一次摘要日志
 pub const FLUSH_INTERVAL_FRAMES: u64 = 1500; // 每 1500 帧 (3 秒) 物理落盘一次，消除高频 f_sync 带来的 SD 卡硬件卡顿
 
@@ -509,7 +513,8 @@ fn main() -> anyhow::Result<()> {
     info!("Sampling Rate : {} Hz (2.0 ms INT-driven on GPIO41)", SAMPLE_RATE_HZ);
     info!("Data Format   : Google Protobuf (telemetry.SensorReading)");
     info!("Storage Mode  : Single session file per recording (session_xxxx.mcap)");
-    info!("WiFi AP       : OFF by default (double-click GPIO42 to start)");
+    info!("Wakeup Mode   : BLE Remote Wakeup ('{}')", ble_config::BLE_DEVICE_NAME);
+    info!("Local Domain  : http://monad.local (mDNS)");
     info!("UART Telemetry: OFF (High Performance Mode)");
     info!("==================================================");
 
@@ -523,15 +528,16 @@ fn main() -> anyhow::Result<()> {
 
     // 检查并初始化用户凭据存储 (NVS 空间)
     let auth_store = AuthStore::new(nvs_partition.clone())?;
-    let initial_password = auth_store.get_password();
     let auth_shared = Arc::new(Mutex::new(auth_store));
 
+    // 拆分射频调制解调器为 WiFi 与 Bluetooth 两个独立外设
+    let (wifi_modem, bt_modem) = peripherals.modem.split();
+
     // 初始化 WiFi 底层驱动 (按需激活模式)
-    let wifi = init_wifi_ap(
-        peripherals.modem,
+    let wifi = init_wifi(
+        wifi_modem,
         sys_loop,
         nvs_partition,
-        initial_password.as_deref(),
     )?;
 
     // 录制状态控制器 (在 Web 端与后台落盘线程之间共享)
@@ -634,52 +640,113 @@ fn main() -> anyhow::Result<()> {
     // 启动后台系统监控任务 (管理 WiFi 节能、GPIO42 多功能按键与 GPIO2 状态指示灯)
     let monitor_running = running.clone();
     let monitor_record_ctrl = record_ctrl.clone();
-    let wifi_monitor_handle = std::thread::Builder::new()
-        .name("sys_mon".to_string())
-        .stack_size(4096)
-        .spawn(move || {
-            let mut tick_counter: u32 = 0;
+    let monitor_cfg = ThreadSpawnConfiguration {
+        name: Some(CStr::from_bytes_with_nul(b"sys_mon\0").unwrap()),
+        stack_size: 16384, // 16KB 栈，适度释放内存给 BLE 连接缓冲池
+        priority: 5,
+        ..Default::default()
+    };
+    monitor_cfg.set()?;
+    let wifi_monitor_handle = std::thread::spawn(move || {
+        let mut tick_counter: u32 = 0;
 
-            let mut button_controller = button::ButtonController::new(
-                record_btn_pin,
-                record_led_pin,
-                monitor_record_ctrl.clone(),
-            );
+        let mut button_controller = button::ButtonController::new(
+            record_btn_pin,
+            record_led_pin,
+            monitor_record_ctrl.clone(),
+        );
 
-            let mut wifi_mgr = WifiManager::new(
-                wifi,
-                auth_shared,
-                monitor_record_ctrl,
-                tracker,
-                WIFI_TIMEOUT_SECS,
-            );
+        let (mut wifi_mgr, _wifi_status) = WifiManager::new(
+            wifi,
+            auth_shared.clone(),
+            monitor_record_ctrl,
+            tracker,
+            WIFI_TIMEOUT_SECS,
+            WifiMode::Sta,
+        );
 
-            info!("WiFi AP & HTTP server are OFF by default. Double-click the GPIO42 button to start them.");
+        // 启动 BLE 蓝牙配网与唤醒服务
+        let mut ble_server = match BleConfigServer::new(bt_modem, auth_shared.clone()) {
+            Ok(mut s) => {
+                if let Err(e) = s.start() {
+                    warn!("Failed to start BLE service: {:#}", e);
+                }
+                Some(s)
+            }
+            Err(e) => {
+                warn!("Failed to initialize BLE config server: {:#}", e);
+                None
+            }
+        };
 
-            while monitor_running.load(Ordering::Relaxed) {
-                // 1. 每 25ms 轮询检测多功能按键与指示灯
-                button_controller.tick(&mut wifi_mgr);
+        info!("==================================================");
+        info!("📡 [Standby] BLE Wakeup Service Active ('{}')", ble_config::BLE_DEVICE_NAME);
+        info!("Waiting for Bluetooth host to connect (Service: 0xFFF0)...");
+        info!("- 0xFFF1 (Read/Write): Current SSID");
+        info!("- 0xFFF2 (Write): Password");
+        info!("- 0xFFF3 (Write 0x01): Wakeup and launch STA HTTP Server");
+        info!("==================================================");
 
-                // 2. 每 500ms (20 个 tick) 检查一次活动超时与关闭请求
-                tick_counter = tick_counter.wrapping_add(1);
-                if tick_counter % 20 == 0 {
-                    if let Err(e) = wifi_mgr.check_and_handle() {
-                        warn!("Error handling WiFi manager timeout: {:#}", e);
+        while monitor_running.load(Ordering::Relaxed) {
+            // 1. 每 25ms 轮询检测多功能按键与指示灯
+            button_controller.tick(&mut wifi_mgr);
+
+            // 2. 轮询 BLE 服务与唤醒指令 (方式 A)
+            if let Some(ref mut ble) = ble_server {
+                ble.poll();
+
+                // 检测是否收到上位机发来的唤醒指令 (向 0xFFF3 写入 0x01)
+                if let Some((maybe_ssid, maybe_pass)) = ble.take_wakeup() {
+                    // 若上位机提交了新凭据，覆盖并持久化写入 NVS；否则保留原有的
+                    if maybe_ssid.is_some() || maybe_pass.is_some() {
+                        let (curr_ssid, curr_pass) = auth_shared.lock().unwrap().get_sta_credentials();
+                        let final_ssid = maybe_ssid.unwrap_or(curr_ssid);
+                        let final_pass = maybe_pass.unwrap_or(curr_pass);
+                        info!("💾 [BLE Config] Saving updated WiFi credentials into NVS: SSID='{}'", final_ssid);
+                        let _ = auth_shared.lock().unwrap().set_sta_credentials(&final_ssid, &final_pass);
+                    } else {
+                        info!("💾 [BLE Config] No credential change submitted, using existing WiFi settings.");
+                    }
+
+                    // 停止 BLE 广播，释放 2.4GHz 射频资源给高速 WiFi
+                    ble.stop();
+
+                    // 唤醒并启动 STA 模式 HTTP Server
+                    info!("🚀 [BLE Wakeup] Starting STA mode WiFi & HTTP Server...");
+                    if let Err(e) = wifi_mgr.start() {
+                        warn!("WiFi STA start error: {:#}. Will retry in background.", e);
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(button::TICK_MS));
+                // 如果 WiFi 已关闭且 BLE 未运行，重新激活 BLE 待机广播
+                if !wifi_mgr.is_active() && !ble.is_running() {
+                    let _ = ble.start();
+                }
             }
 
-            // 线程退出时确保指示灯熄灭，WiFi AP 射频安全切断
-            button_controller.shutdown();
-            let _ = wifi_mgr.stop();
-        })?;
+            // 3. 每 500ms (20 个 tick) 检查一次 WiFi 活动超时与自动重连
+            tick_counter = tick_counter.wrapping_add(1);
+            if tick_counter % 20 == 0 {
+                if let Err(e) = wifi_mgr.check_and_handle() {
+                    warn!("Error handling WiFi manager timeout: {:#}", e);
+                }
+            }
 
-    // 启动 Core 1: 消费与落盘线程 (分配 24KB 栈，优先级提升至 10 以高优先级消耗数据队列)
+            std::thread::sleep(Duration::from_millis(button::TICK_MS));
+        }
+
+        // 线程退出时确保指示灯熄灭，WiFi 与 BLE 射频安全切断
+        button_controller.shutdown();
+        let _ = wifi_mgr.stop();
+        if let Some(ref mut ble) = ble_server {
+            ble.stop();
+        }
+    });
+
+    // 启动 Core 1: 消费与落盘线程 (分配 16KB 栈，优先级提升至 10 以高优先级消耗数据队列)
     let consumer_cfg = ThreadSpawnConfiguration {
         name: Some(CStr::from_bytes_with_nul(b"logger\0").unwrap()),
-        stack_size: 24576,
+        stack_size: 16384,
         priority: 10,
         pin_to_core: Some(Core::Core1),
         ..Default::default()

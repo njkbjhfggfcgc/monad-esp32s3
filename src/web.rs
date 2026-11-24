@@ -4,22 +4,28 @@ use std::fs::File;
 use std::io::Read as IoRead;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use embedded_svc::http::server::Request;
 use embedded_svc::http::Method;
 use embedded_svc::io::Write as EmbedWrite;
-use embedded_svc::wifi::{AccessPointConfiguration, AuthMethod, Configuration};
+use embedded_svc::wifi::{AccessPointConfiguration, AuthMethod, ClientConfiguration, Configuration};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
-use esp_idf_svc::hal::modem::Modem;
+use esp_idf_svc::hal::modem::WifiModem;
 use esp_idf_svc::http::server::{Configuration as HttpServerConfig, EspHttpServer};
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use log::{info, warn};
 
+use crate::mdns::{MdnsManager, MDNS_DOMAIN};
+
 pub const DEFAULT_USERNAME: &str = "user";
 pub const AP_SSID: &str = "Monad-ESP32S3";
+
+/// STA 默认热点连接凭据（首次开机写入 NVS 持久化）
+pub const DEFAULT_STA_SSID: &str = "201";
+pub const DEFAULT_STA_PASS: &str = "12345678";
 
 /// 户外移动采集低功耗配置
 pub const WIFI_TIMEOUT_SECS: u64 = 60; // 无 Web 操作 60 秒 (1分钟) 自动关闭 WiFi AP 射频
@@ -63,6 +69,8 @@ impl Default for RecordControl {
 pub struct AuthStore {
     nvs: EspDefaultNvs,
     cached_password: Option<String>,
+    cached_sta_ssid: String,
+    cached_sta_pass: String,
 }
 
 impl AuthStore {
@@ -83,10 +91,66 @@ impl AuthStore {
             _ => None,
         };
 
+        // 读取或持久化 STA WiFi 名称
+        let mut ssid_buf = [0u8; 64];
+        let cached_sta_ssid = match nvs.get_str("sta_ssid", &mut ssid_buf) {
+            Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                let default_ssid = DEFAULT_STA_SSID;
+                if let Err(e) = nvs.set_str("sta_ssid", default_ssid) {
+                    warn!("Failed to persist default STA SSID into NVS: {:#}", e);
+                } else {
+                    info!("Persisted default STA SSID into NVS: '{}'", default_ssid);
+                }
+                default_ssid.to_string()
+            }
+        };
+
+        // 读取或持久化 STA WiFi 密码
+        let mut pass_buf = [0u8; 64];
+        let cached_sta_pass = match nvs.get_str("sta_pass", &mut pass_buf) {
+            Ok(Some(s)) => s.trim().to_string(),
+            _ => {
+                let default_pass = DEFAULT_STA_PASS;
+                if let Err(e) = nvs.set_str("sta_pass", default_pass) {
+                    warn!("Failed to persist default STA Password into NVS: {:#}", e);
+                } else {
+                    info!("Persisted default STA Password into NVS");
+                }
+                default_pass.to_string()
+            }
+        };
+
         Ok(Self {
             nvs,
             cached_password,
+            cached_sta_ssid,
+            cached_sta_pass,
         })
+    }
+
+    /// 获取 STA 模式的 SSID 与密码
+    pub fn get_sta_credentials(&self) -> (String, String) {
+        (self.cached_sta_ssid.clone(), self.cached_sta_pass.clone())
+    }
+
+    /// 更新 STA 模式的 SSID 与密码并持久化写入 NVS
+    pub fn set_sta_credentials(&mut self, ssid: &str, password: &str) -> Result<()> {
+        let trimmed_ssid = ssid.trim();
+        let trimmed_pass = password.trim();
+        if trimmed_ssid.is_empty() {
+            return Err(anyhow!("STA SSID cannot be empty"));
+        }
+        self.nvs
+            .set_str("sta_ssid", trimmed_ssid)
+            .context("Failed to store sta_ssid into NVS")?;
+        self.nvs
+            .set_str("sta_pass", trimmed_pass)
+            .context("Failed to store sta_pass into NVS")?;
+        self.cached_sta_ssid = trimmed_ssid.to_string();
+        self.cached_sta_pass = trimmed_pass.to_string();
+        info!("Updated STA credentials in NVS: SSID='{}'", trimmed_ssid);
+        Ok(())
     }
 
     /// 检查是否已经完成初次用户注册
@@ -200,6 +264,7 @@ pub struct ActivityTracker {
     last_activity_secs: Arc<AtomicU32>,
     shutdown_requested: Arc<AtomicBool>,
     reconfig_password: Arc<Mutex<Option<String>>>,
+    reconfig_sta: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl ActivityTracker {
@@ -208,6 +273,7 @@ impl ActivityTracker {
             last_activity_secs: Arc::new(AtomicU32::new(monotonic_secs())),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             reconfig_password: Arc::new(Mutex::new(None)),
+            reconfig_sta: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -240,6 +306,20 @@ impl ActivityTracker {
     #[inline]
     pub fn take_reconfig(&self) -> Option<String> {
         let mut guard = self.reconfig_password.lock().unwrap();
+        guard.take()
+    }
+
+    /// 请求更新 STA 热点名称与密码
+    #[inline]
+    pub fn request_sta_reconfig(&self, ssid: String, pass: String) {
+        let mut guard = self.reconfig_sta.lock().unwrap();
+        *guard = Some((ssid, pass));
+    }
+
+    /// 提取待更新的 STA 配置
+    #[inline]
+    pub fn take_sta_reconfig(&self) -> Option<(String, String)> {
+        let mut guard = self.reconfig_sta.lock().unwrap();
         guard.take()
     }
 
@@ -291,22 +371,68 @@ pub fn configure_ap(
     Ok(())
 }
 
+/// WiFi STA (Station) 客户端配置辅助函数
+pub fn configure_sta(
+    wifi: &mut BlockingWifi<EspWifi<'static>>,
+    ssid: &str,
+    password: &str,
+) -> Result<()> {
+    let auth_method = if password.is_empty() {
+        AuthMethod::None
+    } else if password.len() < 8 {
+        warn!(
+            "STA password '{}' is shorter than 8 characters (WPA2 standard requires >= 8 chars). Setting auth threshold to None to prevent driver error.",
+            password
+        );
+        AuthMethod::None
+    } else {
+        AuthMethod::WPA2Personal
+    };
+
+    let client_config = ClientConfiguration {
+        ssid: ssid.try_into().unwrap_or_default(),
+        password: password.try_into().unwrap_or_default(),
+        auth_method,
+        ..Default::default()
+    };
+
+    wifi.set_configuration(&Configuration::Client(client_config))
+        .context("Failed to configure WiFi STA")?;
+    Ok(())
+}
+
 /// 初始化 WiFi 底层驱动 (此时射频未开启，由 WifiManager 按需启停)
-pub fn init_wifi_ap(
-    modem: Modem<'static>,
+pub fn init_wifi(
+    modem: WifiModem<'static>,
     sys_loop: EspSystemEventLoop,
     nvs_partition: EspDefaultNvsPartition,
-    initial_password: Option<&str>,
 ) -> Result<BlockingWifi<EspWifi<'static>>> {
-    info!("Preparing WiFi driver for SoftAP (SSID: '{}')...", AP_SSID);
+    info!("Preparing WiFi driver for ESP32-S3...");
 
-    let mut wifi = BlockingWifi::wrap(
+    let wifi = BlockingWifi::wrap(
         EspWifi::new(modem, sys_loop.clone(), Some(nvs_partition))?,
         sys_loop,
     )?;
 
-    configure_ap(&mut wifi, initial_password)?;
     Ok(wifi)
+}
+
+/// WiFi 工作模式枚举（系统在任意时刻 AP 与 STA 仅开启其中一种）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiMode {
+    Ap,
+    Sta,
+}
+
+/// WiFi 运行时状态快照（供 Web API 轮询展示）
+#[derive(Debug, Clone)]
+pub struct WifiStatusInfo {
+    pub mode: WifiMode,
+    pub is_active: bool,
+    pub sta_ssid: String,
+    pub sta_ip: Option<String>,
+    pub sta_connected: bool,
+    pub mdns_domain: &'static str,
 }
 
 /// 综合 WiFi 与 HTTP 服务器生命周期管理器
@@ -316,8 +442,12 @@ pub struct WifiManager {
     auth_store: Arc<Mutex<AuthStore>>,
     record_ctrl: Arc<Mutex<RecordControl>>,
     tracker: ActivityTracker,
+    mode: WifiMode,
     is_active: bool,
     timeout_secs: u64,
+    status_info: Arc<Mutex<WifiStatusInfo>>,
+    last_sta_connect_attempt: Instant,
+    mdns: MdnsManager,
 }
 
 impl WifiManager {
@@ -327,74 +457,220 @@ impl WifiManager {
         record_ctrl: Arc<Mutex<RecordControl>>,
         tracker: ActivityTracker,
         timeout_secs: u64,
-    ) -> Self {
-        Self {
+        initial_mode: WifiMode,
+    ) -> (Self, Arc<Mutex<WifiStatusInfo>>) {
+        let (initial_ssid, _) = auth_store.lock().unwrap().get_sta_credentials();
+        let status_info = Arc::new(Mutex::new(WifiStatusInfo {
+            mode: initial_mode,
+            is_active: false,
+            sta_ssid: initial_ssid,
+            sta_ip: None,
+            sta_connected: false,
+            mdns_domain: MDNS_DOMAIN,
+        }));
+
+        let mgr = Self {
             wifi,
             server: None,
             auth_store,
             record_ctrl,
             tracker,
+            mode: initial_mode,
             is_active: false,
             timeout_secs,
-        }
+            status_info: status_info.clone(),
+            last_sta_connect_attempt: Instant::now(),
+            mdns: MdnsManager::new(),
+        };
+
+        (mgr, status_info)
     }
 
-    /// 当前 WiFi AP 与 Web 服务是否开启
+    /// 当前 WiFi 模式
+    pub fn mode(&self) -> WifiMode {
+        self.mode
+    }
+
+    /// 当前 WiFi 与 Web 服务是否开启
     pub fn is_active(&self) -> bool {
         self.is_active
     }
 
-    /// 开启 WiFi AP 射频并启动 HTTP Web 服务器
+    /// 切换工作模式 (AP 与 STA 互斥)
+    pub fn switch_mode(&mut self, new_mode: WifiMode) -> Result<()> {
+        if self.mode == new_mode && self.is_active {
+            return Ok(());
+        }
+
+        info!("Switching WiFi mode: {:?} -> {:?}", self.mode, new_mode);
+        let was_active = self.is_active;
+        if was_active {
+            self.stop()?;
+        }
+        self.mode = new_mode;
+        if was_active || new_mode == WifiMode::Sta {
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    /// 开启 WiFi 射频并启动 HTTP Web 服务器
     pub fn start(&mut self) -> Result<()> {
         if self.is_active {
             self.tracker.touch();
             return Ok(());
         }
 
-        info!("Starting WiFi SoftAP (SSID: '{}')...", AP_SSID);
-        self.wifi.start().context("Failed to start WiFi RF hardware")?;
-        self.wifi.wait_netif_up().context("Failed to wait for netif UP")?;
+        match self.mode {
+            WifiMode::Sta => self.start_sta()?,
+            WifiMode::Ap => self.start_ap()?,
+        }
+
+        Ok(())
+    }
+
+    fn start_sta(&mut self) -> Result<()> {
+        let (ssid, pass) = {
+            let auth = self.auth_store.lock().unwrap();
+            auth.get_sta_credentials()
+        };
+
+        info!("Starting WiFi in STA mode (SSID: '{}')...", ssid);
+        configure_sta(&mut self.wifi, &ssid, &pass)?;
+
+        self.wifi.start().context("Failed to start WiFi hardware for STA")?;
+
+        let mut connected = false;
+        let mut ip_str = None;
+
+        info!("Connecting to WiFi network '{}'...", ssid);
+        match self.wifi.connect() {
+            Ok(()) => {
+                info!("STA associated with AP '{}', waiting for DHCP IP...", ssid);
+                match self.wifi.wait_netif_up() {
+                    Ok(()) => {
+                        connected = true;
+                        if let Ok(info) = self.wifi.wifi().sta_netif().get_ip_info() {
+                            let ip = info.ip.to_string();
+                            info!("==================================================");
+                            info!("🌐 [STA Server] WiFi STA Connected Successfully!");
+                            info!("SSID       : '{}'", ssid);
+                            info!("IP Address : http://{}", ip);
+                            info!("Mode       : Always Online (No Auto-Shutdown)");
+                            info!("==================================================");
+                            ip_str = Some(ip);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("DHCP lease acquisition timed out: {:#}. Will retry in background.", e);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Initial WiFi STA connection failed: {:#}. Server will stay online and retry.", e);
+            }
+        }
+
+        self.last_sta_connect_attempt = Instant::now();
 
         let server = start_web_server(
             self.auth_store.clone(),
             self.record_ctrl.clone(),
             self.tracker.clone(),
             self.timeout_secs,
+            self.status_info.clone(),
         ).context("Failed to start HTTP server")?;
 
         self.server = Some(server);
         self.is_active = true;
         self.tracker.touch();
 
+        // 启动 mDNS 局域网服务广播 (http://monad.local)
+        if let Err(e) = self.mdns.start(80) {
+            warn!("Could not start mDNS responder: {:#}", e);
+        }
+
+        {
+            let mut s = self.status_info.lock().unwrap();
+            s.mode = WifiMode::Sta;
+            s.is_active = true;
+            s.sta_ssid = ssid;
+            s.sta_ip = ip_str;
+            s.sta_connected = connected;
+        }
+
+        Ok(())
+    }
+
+    fn start_ap(&mut self) -> Result<()> {
+        let initial_password = {
+            let auth = self.auth_store.lock().unwrap();
+            auth.get_password()
+        };
+
+        info!("Starting WiFi in SoftAP mode (SSID: '{}')...", AP_SSID);
+        configure_ap(&mut self.wifi, initial_password.as_deref())?;
+
+        self.wifi.start().context("Failed to start WiFi hardware for SoftAP")?;
+        self.wifi.wait_netif_up().context("Failed to wait for AP netif UP")?;
+
+        let server = start_web_server(
+            self.auth_store.clone(),
+            self.record_ctrl.clone(),
+            self.tracker.clone(),
+            self.timeout_secs,
+            self.status_info.clone(),
+        ).context("Failed to start HTTP server")?;
+
+        self.server = Some(server);
+        self.is_active = true;
+        self.tracker.touch();
+
+        // 启动 mDNS 局域网服务广播 (http://monad.local)
+        if let Err(e) = self.mdns.start(80) {
+            warn!("Could not start mDNS responder: {:#}", e);
+        }
+
+        {
+            let mut s = self.status_info.lock().unwrap();
+            s.mode = WifiMode::Ap;
+            s.is_active = true;
+            s.sta_ip = None;
+            s.sta_connected = false;
+        }
+
         info!("==================================================");
-        info!("📡 [PowerSave] WiFi AP & Web Server ACTIVATED!");
-        info!("Connect to WiFi '{}' -> http://192.168.71.1", AP_SSID);
-        info!("Inactivity timer: {}s auto-shutdown active.", self.timeout_secs);
+        info!("📡 [AP Server] WiFi SoftAP Activated!");
+        info!("SSID       : '{}'", AP_SSID);
+        info!("IP Address : http://192.168.71.1 或 http://{}", MDNS_DOMAIN);
+        info!("Auto-Sleep : {}s inactivity timeout active.", self.timeout_secs);
         info!("==================================================");
         Ok(())
     }
 
-    /// 完全关闭 WiFi 射频并销毁 HTTP 服务任务 (进入极低功耗模式)
+    /// 完全关闭 WiFi 射频并销毁 HTTP 服务任务
     pub fn stop(&mut self) -> Result<()> {
         if !self.is_active {
             return Ok(());
         }
 
-        info!("Shutting down Web Server & WiFi AP for ultra-low-power mode...");
-        // 1. 释放 HTTP 服务器实例（终止 httpd FreeRTOS 任务并释放 12KB 栈与套接字）
+        info!("Shutting down Web Server & WiFi RF...");
         self.server = None;
+        self.mdns.stop();
 
-        // 2. 切断 WiFi 射频放大器供电
         if let Err(e) = self.wifi.stop() {
             warn!("Warning while stopping WiFi: {:#}", e);
         }
 
         self.is_active = false;
-        info!("==================================================");
-        info!("💤 [PowerSave] WiFi AP & Web Server DEACTIVATED.");
-        info!("RF radio is OFF. Device in ultra-low-power recording mode.");
-        info!("Double-click the GPIO42 button anytime to re-activate WiFi.");
-        info!("==================================================");
+        {
+            let mut s = self.status_info.lock().unwrap();
+            s.is_active = false;
+            s.sta_connected = false;
+            s.sta_ip = None;
+        }
+
+        info!("💤 WiFi & Web Server Deactivated.");
         Ok(())
     }
 
@@ -407,58 +683,112 @@ impl WifiManager {
         }
     }
 
-    /// 重设热点密码为 WPA2
+    /// 重设热点密码为 WPA2 (仅在 AP 模式有效)
     pub fn reconfigure_password(&mut self, password: &str) -> Result<()> {
-        configure_ap(&mut self.wifi, Some(password))?;
-        info!("WiFi AP reconfigured with WPA2 password: {}", password);
+        if self.mode == WifiMode::Ap {
+            configure_ap(&mut self.wifi, Some(password))?;
+            info!("WiFi AP reconfigured with WPA2 password: {}", password);
+        }
         Ok(())
     }
 
-    /// 重置密码并恢复为免密开放模式 (供长按 5 秒按键调用)
+    /// 重置密码并恢复为免密开放模式 (供长按按键调用)
     pub fn reset_password_and_open(&mut self) -> Result<()> {
-        info!("Resetting password to Open Mode (5-second button press)...");
+        info!("Resetting password to Open Mode (button long press)...");
         if let Ok(mut auth) = self.auth_store.lock() {
             let _ = auth.clear_password();
         }
-        configure_ap(&mut self.wifi, None)?;
+        if self.mode == WifiMode::Ap {
+            configure_ap(&mut self.wifi, None)?;
+        }
         if !self.is_active {
             self.start()?;
         }
         self.tracker.touch();
         info!("==================================================");
-        info!("🔑 Password reset complete. WiFi AP is now OPEN ('{}') without password.", AP_SSID);
-        info!("Connect to WiFi and visit http://192.168.71.1 to set a new password.");
+        info!("🔑 Password reset complete. Web Console reset to open mode.");
         info!("==================================================");
         Ok(())
     }
 
-    /// 定期检查超时与关闭/重配置请求 (供后台监控线程调用)
+    /// 定期检查超时与关闭/重连请求 (供后台监控线程调用)
     pub fn check_and_handle(&mut self) -> Result<()> {
-        if !self.is_active {
-            return Ok(());
-        }
-
-        // 1. 检查是否有来自 Web 端 /setup 的密码重配置请求
-        if let Some(pwd) = self.tracker.take_reconfig() {
-            if let Err(e) = self.reconfigure_password(&pwd) {
-                warn!("Failed to apply new AP password: {:#}", e);
+        // 1. 检查是否有来自 Web 端更新 STA WiFi 配置的请求
+        if let Some((ssid, pass)) = self.tracker.take_sta_reconfig() {
+            info!("Applying new STA credentials: SSID='{}'", ssid);
+            if let Ok(mut auth) = self.auth_store.lock() {
+                let _ = auth.set_sta_credentials(&ssid, &pass);
+            }
+            if self.mode == WifiMode::Sta && self.is_active {
+                info!("Restarting STA connection with new credentials...");
+                let _ = self.stop();
+                let _ = self.start();
+                return Ok(());
             }
         }
 
-        // 2. 检查是否有来自 Web 页面按钮的立即关闭请求
+        // 2. 检查是否有来自 Web 端请求关闭 WiFi 射频
         if self.tracker.take_shutdown_request() {
             info!("⚡ Immediate WiFi shutdown requested via Web API.");
             self.stop()?;
             return Ok(());
         }
 
-        // 3. 检查是否无网页操作超时
-        if self.tracker.is_timed_out(self.timeout_secs) {
-            info!(
-                "⏱️ Inactivity timeout ({}s) reached. Shutting down WiFi AP to save power.",
-                self.timeout_secs
-            );
-            self.stop()?;
+        // 3. AP 模式处理逻辑
+        if self.mode == WifiMode::Ap {
+            if !self.is_active {
+                return Ok(());
+            }
+
+            if let Some(pwd) = self.tracker.take_reconfig() {
+                if let Err(e) = self.reconfigure_password(&pwd) {
+                    warn!("Failed to apply new AP password: {:#}", e);
+                }
+            }
+
+            if self.tracker.is_timed_out(self.timeout_secs) {
+                info!(
+                    "⏱️ Inactivity timeout ({}s) reached. Shutting down WiFi AP to save power.",
+                    self.timeout_secs
+                );
+                self.stop()?;
+            }
+            return Ok(());
+        }
+
+        // 4. STA 模式处理逻辑：若处于激活状态则保持在线并自动重连
+        if self.mode == WifiMode::Sta {
+            if !self.is_active {
+                // WiFi 处于待机休眠阶段（等待蓝牙唤醒），保持完全静默，不争夺 2.4GHz 射频资源
+                return Ok(());
+            }
+
+            let is_connected = self.wifi.is_connected().unwrap_or(false);
+            if !is_connected {
+                // 每隔 10 秒尝试重连一次
+                if self.last_sta_connect_attempt.elapsed() >= Duration::from_secs(10) {
+                    self.last_sta_connect_attempt = Instant::now();
+                    let (ssid, _) = self.auth_store.lock().unwrap().get_sta_credentials();
+                    info!("[STA Server] WiFi disconnected. Attempting to reconnect to '{}'...", ssid);
+                    let _ = self.wifi.connect();
+                    let _ = self.wifi.wait_netif_up();
+                }
+                let mut s = self.status_info.lock().unwrap();
+                s.sta_connected = false;
+                s.sta_ip = None;
+            } else {
+                let mut s = self.status_info.lock().unwrap();
+                s.sta_connected = true;
+                if s.sta_ip.is_none() {
+                    if let Ok(info) = self.wifi.wifi().sta_netif().get_ip_info() {
+                        if !info.ip.is_unspecified() {
+                            let ip = info.ip.to_string();
+                            info!("🌐 [STA Server] IP acquired: http://{}", ip);
+                            s.sta_ip = Some(ip);
+                        }
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -471,10 +801,11 @@ pub fn start_web_server(
     record_ctrl: Arc<Mutex<RecordControl>>,
     tracker: ActivityTracker,
     timeout_secs: u64,
+    wifi_status: Arc<Mutex<WifiStatusInfo>>,
 ) -> Result<EspHttpServer<'static>> {
     let server_config = HttpServerConfig {
         stack_size: 12288,
-        max_uri_handlers: 12,
+        max_uri_handlers: 14,
         ..Default::default()
     };
 
@@ -612,6 +943,7 @@ pub fn start_web_server(
     let auth_for_status = auth_store.clone();
     let ctrl_for_status = record_ctrl.clone();
     let tracker_for_status = tracker.clone();
+    let wifi_status_for_status = wifi_status.clone();
     server.fn_handler::<anyhow::Error, _>("/api/status", Method::Get, move |req| {
         tracker_for_status.touch();
         let auth = auth_for_status.lock().unwrap();
@@ -620,11 +952,30 @@ pub fn start_web_server(
         }
 
         let ctrl = ctrl_for_status.lock().unwrap();
-        let remaining_s = tracker_for_status.remaining_secs(timeout_secs);
+        let wifi_info = wifi_status_for_status.lock().unwrap();
+        let remaining_s = if wifi_info.mode == WifiMode::Sta {
+            0
+        } else {
+            tracker_for_status.remaining_secs(timeout_secs)
+        };
+
+        let mode_str = match wifi_info.mode {
+            WifiMode::Ap => "ap",
+            WifiMode::Sta => "sta",
+        };
+
         let json = format!(
-            r#"{{"recording":{},"session":"{}","frames":{},"wifi_remaining_s":{},"wifi_timeout_s":{}}}"#,
-            ctrl.is_recording, ctrl.current_session, ctrl.frames_recorded,
-            remaining_s, timeout_secs
+            r#"{{"recording":{},"session":"{}","frames":{},"mode":"{}","sta_ssid":"{}","sta_ip":"{}","sta_connected":{},"mdns":"{}","wifi_remaining_s":{},"wifi_timeout_s":{}}}"#,
+            ctrl.is_recording,
+            ctrl.current_session,
+            ctrl.frames_recorded,
+            mode_str,
+            wifi_info.sta_ssid,
+            wifi_info.sta_ip.as_deref().unwrap_or(""),
+            wifi_info.sta_connected,
+            wifi_info.mdns_domain,
+            remaining_s,
+            if wifi_info.mode == WifiMode::Sta { 0 } else { timeout_secs }
         );
 
         send_json_response(req, 200, &json)
@@ -756,6 +1107,55 @@ pub fn start_web_server(
                 send_json_response(req, 500, r#"{"status":"error","message":"delete failed"}"#)
             }
         }
+    })?;
+
+    // ==========================================
+    // 路由 9: POST /api/sta/config (热更新 STA WiFi 凭据)
+    // ==========================================
+    let auth_for_sta_cfg = auth_store.clone();
+    let tracker_for_sta_cfg = tracker.clone();
+    server.fn_handler::<anyhow::Error, _>("/api/sta/config", Method::Post, move |mut req| {
+        tracker_for_sta_cfg.touch();
+        let auth = auth_for_sta_cfg.lock().unwrap();
+        if !auth.is_registered() || !auth.verify_auth(req.header("Authorization")) {
+            return send_unauthorized_response(req);
+        }
+        drop(auth);
+
+        let mut body = Vec::new();
+        let mut buf = [0u8; 128];
+        loop {
+            let n = req.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+            if body.len() > 1024 {
+                break;
+            }
+        }
+
+        let body_str = String::from_utf8_lossy(&body);
+        let mut ssid = None;
+        let mut password = None;
+
+        for pair in body_str.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "ssid" {
+                    ssid = Some(url_decode(v));
+                } else if k == "password" {
+                    password = Some(url_decode(v));
+                }
+            }
+        }
+
+        let Some(ssid) = ssid else {
+            return send_json_response(req, 400, r#"{"status":"error","message":"missing ssid"}"#);
+        };
+        let password = password.unwrap_or_default();
+
+        tracker_for_sta_cfg.request_sta_reconfig(ssid, password);
+        send_json_response(req, 200, r#"{"status":"ok","message":"sta credentials updated"}"#)
     })?;
 
     info!("HTTP server listening on port 80");
@@ -1305,9 +1705,27 @@ const DASHBOARD_TAIL: &str = r#"    </div>
           isRecordingGlobal = data.recording;
           sessionNameGlobal = data.session;
           frameCountGlobal = data.frames;
-          if (data.wifi_remaining_s !== undefined) {
-            const cd = document.getElementById('wifi-countdown');
-            if (cd) cd.innerText = data.wifi_remaining_s;
+          if (data.mode === 'sta') {
+            const titleEl = document.getElementById('txt-wifi-title');
+            const hintEl = document.getElementById('txt-wifi-hint');
+            const offBtn = document.getElementById('btn-wifi-off');
+            if (offBtn) offBtn.style.display = 'none';
+            if (titleEl) titleEl.innerText = "局域网在线模式 (STA Mode)";
+            if (hintEl) {
+              const mdnsLink = data.mdns ? `<a href='http://${data.mdns}' target='_blank' style='color:#2980b9;font-weight:bold;text-decoration:underline;'>http://${data.mdns}</a>` : 'http://monad.local';
+              if (data.sta_connected) {
+                hintEl.innerHTML = `已连入路由器: <strong>${data.sta_ssid}</strong> | 域名直达: <strong>${mdnsLink}</strong> (IP: ${data.sta_ip || '--'})`;
+              } else {
+                hintEl.innerHTML = `正在连接目标路由器: <strong>${data.sta_ssid}</strong>... (局域网域名: <strong>${mdnsLink}</strong>)`;
+              }
+            }
+          } else {
+            const offBtn = document.getElementById('btn-wifi-off');
+            if (offBtn) offBtn.style.display = '';
+            if (data.wifi_remaining_s !== undefined) {
+              const cd = document.getElementById('wifi-countdown');
+              if (cd) cd.innerText = data.wifi_remaining_s;
+            }
           }
           updateStatusBadge();
           document.querySelectorAll('.del-btn').forEach(b => {
