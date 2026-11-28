@@ -126,18 +126,19 @@ ESP32-S3 采用单天线 2.4GHz 射频（WiFi 与 蓝牙共用天线与基带）
 - 基础访问地址:
   - mDNS 域名地址: http://monad.local (同一局域网下任意设备免 IP 输入)
   - STA 局域网地址: http://<DHCP分配的IP> (例如 http://192.168.1.100)
-  - AP 热点地址  : http://192.168.71.1 (若运行在 AP 模式下)
   - 服务端口: 80 (默认 HTTP 端口)
+
+- 架构特性:
+  - 纯 RESTful API 架构，无任何 HTML/静态文件冗余，全部返回 application/json。
+  - 支持跨域请求 (CORS Access-Control-Allow-Origin: *)。
 
 - 身份认证方式:
   - 标准 HTTP Basic Authentication (RFC 7617)
   - 请求头: Authorization: Basic <base64(user:password)>
   - 默认用户名: user
-  - 密码机制:
-    - 首次开机时进入免密设置阶段，访问 http://monad.local 会自动展示注册页面；
-    - 在注册页面设置 8 位以上管理密码后，持久化保存到 NVS "auth" 命名空间；
-    - 长按开发板按键 (GPIO42) 3 秒可重置密码，恢复为免密未配置模式。
-  - 未认证响应: HTTP 401 Unauthorized，响应头带有 WWW-Authenticate: Basic realm="Monad"
+  - 免密模式 (Open Mode): 未设置密码时为免密开放模式，API 直接放行，无需认证；
+  - 密码设置/清除: 通过 [POST] /api/auth/password 接口或长按开发板按键 (GPIO42) 3秒重置为免密模式。
+  - 未认证响应: HTTP 401 Unauthorized (application/json)
 
 2. API 路由详细说明
 --------------------------------------------------------------------------------
@@ -145,33 +146,40 @@ ESP32-S3 采用单天线 2.4GHz 射频（WiFi 与 蓝牙共用天线与基带）
 --------------------------------------------------------------------------------
 (1) [GET] /
 --------------------------------------------------------------------------------
-功能: 获取黑匣子 Web 控制台可视化界面。
-认证: 若已注册需 Basic Auth；若未注册返回初次密码设置页。
+功能: 设备连通性与服务概要检测。
+认证: 免认证。
 请求参数: 无
-响应格式: text/html; charset=utf-8
-说明:
-- 包含中/英/日多语言切换；
-- 包含实时录制状态、已录制帧数、局域网 IP 与 mDNS 域名显示；
-- 包含 SD 卡内历史录制文件的浏览、直接下载与单键删除功能。
+响应格式: application/json
+响应示例:
+{
+  "service": "monad-esp32s3",
+  "status": "online",
+  "ip": "192.168.1.150",
+  "mdns": "http://monad.local"
+}
 
 --------------------------------------------------------------------------------
-(2) [POST] /setup
+(2) [GET] /api/files
 --------------------------------------------------------------------------------
-功能: 初次使用时提交并绑定管理密码。
-认证: 无需认证 (仅在未配置密码时允许调用)。
-Content-Type: application/x-www-form-urlencoded
-请求体参数:
-  - password: 字符串，长度至少 8 位 (满足 WPA2/Web 安全规范)。
-响应格式: text/html
-响应状态码:
-  - 200 OK: 密码设置成功，提示用户使用账号 'user' 和新密码登录。
-  - 400 Bad Request: 密码缺失或长度小于 8 位。
+功能: 查询 SD 卡内所有录制文件列表及字节大小。
+认证: 需要 Basic Auth (免密模式除外)。
+请求参数: 无
+响应格式: application/json
+响应示例:
+{
+  "status": "ok",
+  "count": 2,
+  "files": [
+    { "name": "session_0001.mcap", "size": 1245184 },
+    { "name": "session_0002.mcap", "size": 3491840 }
+  ]
+}
 
 --------------------------------------------------------------------------------
 (3) [GET] /api/status
 --------------------------------------------------------------------------------
-功能: 查询当前黑匣子录制状态、网络配置与系统参数 (供前端轮询)。
-认证: 需要 Basic Auth。
+功能: 查询当前黑匣子录制状态、网络配置与系统参数。
+认证: 需要 Basic Auth (免密模式除外)。
 请求参数: 无
 响应格式: application/json
 响应示例:
@@ -179,13 +187,10 @@ Content-Type: application/x-www-form-urlencoded
   "recording": false,
   "session": "session_0001.mcap",
   "frames": 12500,
-  "mode": "sta",
   "sta_ssid": "201",
   "sta_ip": "192.168.1.150",
   "sta_connected": true,
-  "mdns": "monad.local",
-  "wifi_remaining_s": 0,
-  "wifi_timeout_s": 0
+  "mdns": "monad.local"
 }
 字段解析:
 - recording       (bool)   : 当前是否正在进行传感器数据录制
@@ -298,7 +303,7 @@ Content-Type: application/x-www-form-urlencoded
 响应示例:
 {
   "status": "ok",
-  "message": "WiFi AP shutting down"
+  "message": "wifi shutting down"
 }
 说明:
 - 触发后立即注销 HTTP 服务并切断 WiFi 射频功率放大器供电；

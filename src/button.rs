@@ -173,9 +173,9 @@ impl ButtonController {
             GestureState::SecondPress => {
                 if !is_down {
                     // 第二次短按释放：确认为独占双击！
-                    info!("🔘 [Button] GPIO42 Double-clicked! Toggling WiFi AP & HTTP Server...");
+                    info!("🔘 [Button] GPIO42 Double-clicked! Toggling WiFi STA & HTTP API Server...");
                     if let Err(e) = wifi_mgr.toggle() {
-                        warn!("Failed to toggle WiFi AP: {:#}", e);
+                        warn!("Failed to toggle WiFi STA: {:#}", e);
                     }
                     self.fsm_state = GestureState::Idle;
                 }

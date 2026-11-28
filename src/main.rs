@@ -33,7 +33,7 @@ use mcap::{McapRecorder, SyncFile};
 use mpu6050::{AccelScale, DlpfConfig, GyroScale, Mpu6050, MPU6050_I2C_ADDR_DEFAULT};
 use sdcard::SdCard;
 use web::{
-    init_wifi, ActivityTracker, AuthStore, RecordControl, WifiManager, WifiMode,
+    init_wifi, ActivityTracker, AuthStore, RecordControl, WifiManager,
     WIFI_TIMEOUT_SECS,
 };
 
@@ -200,13 +200,13 @@ fn create_session_file(base_dir: &str) -> Option<(McapRecorder<SyncFile>, u16, S
 }
 
 /// 采集任务线程函数 (Core 0, 高优先级 15)
-/// 采集任务线程函数 (Core 0, 高优先级 15)
 /// 由 MPU6050 GPIO41 硬件中断驱动 (500Hz)，完成传感器硬实时采样与数据推送，绝不触碰任何阻塞性 I/O
 fn sampler_task(
     i2c_driver: I2cDriver<'static>,
     int_gpio: esp_idf_svc::hal::gpio::Gpio41,
     tx: SyncSender<SensorFrame>,
     running: Arc<AtomicBool>,
+    sampling_enabled: Arc<AtomicBool>,
 ) {
     let i2c_bus = RefCell::new(i2c_driver);
 
@@ -292,11 +292,37 @@ fn sampler_task(
     let start_time = Instant::now();
     let mut last_sample_time = Instant::now();
     let mut dropped_frames = 0u64;
+    let mut was_sampling_enabled = sampling_enabled.load(Ordering::Relaxed);
 
     // 预读一次 MPU6050，清除上电初始化阶段可能已触发并挂起的历史中断状态
     let _ = imu.read();
+    if !was_sampling_enabled {
+        let _ = int_pin.disable_interrupt();
+        info!("[Core 0 / Sampler] Sampling idle until recording starts");
+    }
 
     while running.load(Ordering::Relaxed) {
+        let is_sampling_enabled = sampling_enabled.load(Ordering::Relaxed);
+        if !is_sampling_enabled {
+            if was_sampling_enabled {
+                let _ = int_pin.disable_interrupt();
+                info!("[Core 0 / Sampler] Sampling paused (no active recording session)");
+            }
+            was_sampling_enabled = false;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        if !was_sampling_enabled {
+            // Resume sampling: reset timing to avoid a large dt spike after idle pause.
+            last_sample_time = Instant::now();
+            let _ = imu.read(); // Clear any pending data-ready state before re-enabling INT.
+            let _ = notification.wait(1);
+            let _ = int_pin.enable_interrupt();
+            was_sampling_enabled = true;
+            info!("[Core 0 / Sampler] Sampling resumed for active recording session");
+        }
+
         // 等待来自 MPU6050 (GPIO41) 的硬件中断通知 (带 10ms 超时防死锁兜底)
         let is_timeout = notification.wait(10).is_none();
         // 无论是由中断唤醒还是超时兜底唤醒，立即重新使能 GPIO41 中断
@@ -383,6 +409,7 @@ fn logger_task(
     rx: Receiver<SensorFrame>,
     record_ctrl: Arc<Mutex<RecordControl>>,
     has_sd_card: bool,
+    sampling_enabled: Arc<AtomicBool>,
 ) {
     info!("[Core 1 / Logger] Started Protobuf recording thread (Standby by default)");
 
@@ -423,6 +450,7 @@ fn logger_task(
                     if !has_sd_card {
                         error!("Cannot start recording: SD card is not mounted or failed!");
                         ctrl.is_recording = false;
+                        sampling_enabled.store(false, Ordering::Relaxed);
                     } else if mcap_recorder.is_none() {
                         session_frame_count = 0;
                         mcap_recorder = create_session_file("/sdcard");
@@ -431,18 +459,37 @@ fn logger_task(
                                 path.rsplit('/').next().unwrap_or("").to_string();
                             ctrl.frames_recorded = 0;
                             ctrl.is_recording = true;
+                            sampling_enabled.store(true, Ordering::Relaxed);
                             info!("Session started: {}", ctrl.current_session);
                         } else {
                             error!("Cannot start session: failed to create MCAP file");
                             ctrl.is_recording = false;
+                            sampling_enabled.store(false, Ordering::Relaxed);
                         }
                     }
                     ctrl.request = None;
                 }
                 // 请求停止当前会话录制
                 else if ctrl.request == Some(false) {
-                    if let Some((mut rec, _, path)) = mcap_recorder.take() {
-                        info!("Stop requested: finalizing {} (writing footer)...", path);
+                    sampling_enabled.store(false, Ordering::Relaxed);
+                    if let Some((mut rec, ch_id, path)) = mcap_recorder.take() {
+                        // Give sampler time to observe pause, then drain queued frames.
+                        std::thread::sleep(Duration::from_millis(120));
+                        while let Ok(frame) = rx.try_recv() {
+                            processed_frames += 1;
+                            session_frame_count += 1;
+                            let encoded_len = frame.encode_protobuf(&mut encode_buf);
+                            if let Err(e) =
+                                rec.write_message(ch_id, frame.timestamp_ns, &encode_buf[..encoded_len])
+                            {
+                                error!("MCAP write error while draining queue: {:#}", e);
+                                break;
+                            }
+                        }
+                        info!(
+                            "Stop requested: finalizing {} ({} frames, writing footer)...",
+                            path, session_frame_count
+                        );
                         if let Err(e) = rec.finish() {
                             error!("Failed to write MCAP footer: {:#}", e);
                         } else {
@@ -450,6 +497,7 @@ fn logger_task(
                         }
                     }
                     ctrl.is_recording = false;
+                    ctrl.frames_recorded = session_frame_count;
                     ctrl.request = None;
                 }
 
@@ -495,6 +543,7 @@ fn logger_task(
     }
 
     // 4. 退出程序时的最终安全收尾：将当前会话文件的 Footer 完整写入
+    sampling_enabled.store(false, Ordering::Relaxed);
     if let Some((mut rec, _, path)) = mcap_recorder.take() {
         info!("Shutting down, finalizing session file {}...", path);
         let _ = rec.finish();
@@ -615,6 +664,7 @@ fn main() -> anyhow::Result<()> {
     // ==========================================
     let (tx, rx) = sync_channel::<SensorFrame>(QUEUE_CAPACITY);
     let running = Arc::new(AtomicBool::new(true));
+    let sampling_enabled = Arc::new(AtomicBool::new(false));
 
     // 后台控制台监听任务 (输入任意键/回车/上位机发送 q 时优雅退出)
     let running_listener = running.clone();
@@ -662,7 +712,6 @@ fn main() -> anyhow::Result<()> {
             monitor_record_ctrl,
             tracker,
             WIFI_TIMEOUT_SECS,
-            WifiMode::Sta,
         );
 
         // 启动 BLE 蓝牙配网与唤醒服务
@@ -753,8 +802,9 @@ fn main() -> anyhow::Result<()> {
     };
     consumer_cfg.set()?;
     let logger_record_ctrl = record_ctrl.clone();
+    let logger_sampling_enabled = sampling_enabled.clone();
     let logger_handle = std::thread::spawn(move || {
-        logger_task(rx, logger_record_ctrl, has_sd_card);
+        logger_task(rx, logger_record_ctrl, has_sd_card, logger_sampling_enabled);
     });
 
     // 启动 Core 0: 高优先级采样线程 (拥有 I2C 总线并完成传感器硬实时采样，分配 10KB 栈)
@@ -767,13 +817,20 @@ fn main() -> anyhow::Result<()> {
     };
     producer_cfg.set()?;
     let sampler_running = running.clone();
+    let sampler_sampling_enabled = sampling_enabled.clone();
     let sampler_gpio41 = peripherals.pins.gpio41;
     let sampler_handle = std::thread::spawn(move || {
-        sampler_task(i2c_driver, sampler_gpio41, tx, sampler_running);
+        sampler_task(
+            i2c_driver,
+            sampler_gpio41,
+            tx,
+            sampler_running,
+            sampler_sampling_enabled,
+        );
     });
 
     info!("==================================================");
-    info!("Dual-core Protobuf telemetry active @ {}Hz", SAMPLE_RATE_HZ);
+    info!("Dual-core telemetry ready (sampling activates during recording @ {}Hz)", SAMPLE_RATE_HZ);
     info!("Recording into a single session_xxxx.mcap file on SD card.");
     info!("Press Enter or send 'q' in serial console to stop & write MCAP footer.");
     info!("==================================================");

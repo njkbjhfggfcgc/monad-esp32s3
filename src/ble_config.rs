@@ -13,7 +13,7 @@ use log::{info, warn};
 
 use crate::web::AuthStore;
 
-pub const BLE_DEVICE_NAME: &str = "Monad-Config";
+pub const BLE_DEVICE_NAME: &str = "Monad-Ble";
 
 // 自定义 16-bit BLE 基础服务 UUID
 pub const SERVICE_UUID: BleUuid = BleUuid::uuid16(0xFFF0);
