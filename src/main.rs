@@ -557,27 +557,46 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     EspLogger::initialize_default();
 
-    info!("==================================================");
-    info!("Starting Monad ESP32-S3 Protobuf Binary Telemetry");
-    info!("Sampling Rate : {} Hz (2.0 ms INT-driven on GPIO41)", SAMPLE_RATE_HZ);
-    info!("Data Format   : Google Protobuf (telemetry.SensorReading)");
-    info!("Storage Mode  : Single session file per recording (session_xxxx.mcap)");
-    info!("Wakeup Mode   : BLE Remote Wakeup ('{}')", ble_config::BLE_DEVICE_NAME);
-    info!("Local Domain  : http://monad.local (mDNS)");
-    info!("UART Telemetry: OFF (High Performance Mode)");
-    info!("==================================================");
-
-    let peripherals = Peripherals::take()?;
-
     // ==========================================
-    // 0. 初始化系统事件循环、NVS 与 WiFi 节能管理器
+    // 0. 初始化系统事件循环、NVS 与设备身份
     // ==========================================
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs_partition = EspDefaultNvsPartition::take()?;
 
-    // 检查并初始化用户凭据存储 (NVS 空间)
-    let auth_store = AuthStore::new(nvs_partition.clone())?;
+    let (auth_store, dev_id_generated) = AuthStore::new(nvs_partition.clone())?;
+    let device_id = auth_store.device_id().to_string();
+    let ble_device_name = format!("Monad-Ble-{}", device_id);
+    let mdns_hostname = format!("monad-{}", device_id);
+    let mdns_domain = format!("{}.local", mdns_hostname);
     let auth_shared = Arc::new(Mutex::new(auth_store));
+
+    if dev_id_generated {
+        info!(
+            "Device ID was missing. Generated '{}' and stored in NVS; restarting to apply identity.",
+            device_id
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        unsafe {
+            esp_idf_svc::sys::esp_restart();
+        }
+        #[allow(unreachable_code)]
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    info!("==================================================");
+    info!("Starting Monad ESP32-S3 Protobuf Binary Telemetry");
+    info!("Device ID     : {}", device_id);
+    info!("Sampling Rate : {} Hz (2.0 ms INT-driven on GPIO41)", SAMPLE_RATE_HZ);
+    info!("Data Format   : Google Protobuf (telemetry.SensorReading)");
+    info!("Storage Mode  : Single session file per recording (session_xxxx.mcap)");
+    info!("Wakeup Mode   : BLE Remote Wakeup ('{}')", ble_device_name);
+    info!("Local Domain  : http://{} (mDNS)", mdns_domain);
+    info!("UART Telemetry: OFF (High Performance Mode)");
+    info!("==================================================");
+
+    let peripherals = Peripherals::take()?;
 
     // 拆分射频调制解调器为 WiFi 与 Bluetooth 两个独立外设
     let (wifi_modem, bt_modem) = peripherals.modem.split();
@@ -636,7 +655,7 @@ fn main() -> anyhow::Result<()> {
     // 2. 初始化 SD 卡与创建会话专属文件夹
     // ==========================================
     let _mount = match SdCard::new(
-        peripherals.sdmmc1,
+        peripherals.sdmmc0,
         peripherals.pins.gpio38,
         peripherals.pins.gpio39,
         peripherals.pins.gpio40,
@@ -690,6 +709,9 @@ fn main() -> anyhow::Result<()> {
     // 启动后台系统监控任务 (管理 WiFi 节能、GPIO42 多功能按键与 GPIO2 状态指示灯)
     let monitor_running = running.clone();
     let monitor_record_ctrl = record_ctrl.clone();
+    let monitor_ble_name = ble_device_name.clone();
+    let monitor_mdns_hostname = mdns_hostname.clone();
+    let monitor_mdns_domain = mdns_domain.clone();
     let monitor_cfg = ThreadSpawnConfiguration {
         name: Some(CStr::from_bytes_with_nul(b"sys_mon\0").unwrap()),
         stack_size: 16384, // 16KB 栈，适度释放内存给 BLE 连接缓冲池
@@ -712,10 +734,12 @@ fn main() -> anyhow::Result<()> {
             monitor_record_ctrl,
             tracker,
             WIFI_TIMEOUT_SECS,
+            monitor_mdns_hostname,
+            monitor_mdns_domain,
         );
 
         // 启动 BLE 蓝牙配网与唤醒服务
-        let mut ble_server = match BleConfigServer::new(bt_modem, auth_shared.clone()) {
+        let mut ble_server = match BleConfigServer::new(bt_modem, auth_shared.clone(), monitor_ble_name.clone()) {
             Ok(mut s) => {
                 if let Err(e) = s.start() {
                     warn!("Failed to start BLE service: {:#}", e);
@@ -729,7 +753,7 @@ fn main() -> anyhow::Result<()> {
         };
 
         info!("==================================================");
-        info!("📡 [Standby] BLE Wakeup Service Active ('{}')", ble_config::BLE_DEVICE_NAME);
+        info!("📡 [Standby] BLE Wakeup Service Active ('{}')", monitor_ble_name);
         info!("Waiting for Bluetooth host to connect (Service: 0xFFF0)...");
         info!("- 0xFFF1 (Read/Write): Current SSID");
         info!("- 0xFFF2 (Write): Password");

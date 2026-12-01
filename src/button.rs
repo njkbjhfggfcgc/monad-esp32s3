@@ -15,7 +15,7 @@ pub const RECORD_BTN_ACTIVE_HIGH: bool = false;
 pub const TICK_MS: u64 = 25;
 pub const DEBOUNCE_STABLE_TICKS: u32 = 2;   // 连续 50ms (2 * 25ms) 稳定才判定电平翻转，彻底过滤物理抖动
 pub const DOUBLE_CLICK_GAP_TICKS: u32 = 14; // 350ms (14 * 25ms) 双击等待窗口期
-pub const LONG_PRESS_TICKS: u32 = 120;      // 3000ms (120 * 25ms = 3.0 秒) 触发密码重置
+pub const LONG_PRESS_TICKS: u32 = 120;      // 3000ms (120 * 25ms = 3.0 秒) 触发恢复出厂设置
 pub const MAX_SHORT_PRESS_TICKS: u32 = 40;  // 1000ms 为有效短按上限 (超过 1 秒未达 3 秒视为中途放弃)
 
 /// 确定性有限状态机状态定义
@@ -98,7 +98,7 @@ impl ButtonController {
         // 2. Layer-2: 确定性手势状态机 (FSM)
         // 单击: 启停录制 (确认为单次短按后执行)
         // 双击: 开关 WiFi AP 与 HTTP 服务 (350ms 内连按两次)
-        // 长按 3 秒: 重置密码为开放免密配网模式 (满 3 秒立即触发)
+        // 长按 3 秒: 恢复出厂设置（清除 app NVS 配置键并重启）(满 3 秒立即触发)
         // ==========================================
         match self.fsm_state {
             GestureState::Idle => {
@@ -111,12 +111,12 @@ impl ButtonController {
                 if is_down {
                     let next_ticks = ticks.saturating_add(1);
                     if next_ticks >= LONG_PRESS_TICKS {
-			info!("ticks: {}", next_ticks);
+                        info!("ticks: {}", next_ticks);
                         // 满 3 秒立即触发长按事件，无需等待松手
-                        info!("🔘 [Button] GPIO42 Long-pressed (3s)! Resetting password to Open Mode...");
+                        info!("🔘 [Button] GPIO42 Long-pressed (3s)! Factory reset requested...");
 
-                        if let Err(e) = wifi_mgr.reset_password_and_open() {
-                            warn!("Failed to reset password: {:#}", e);
+                        if let Err(e) = wifi_mgr.factory_reset_app_config() {
+                            warn!("Failed to factory reset app config: {:#}", e);
                         }
 
                         // LED 快速连闪 3 次提供直观物理反馈
@@ -128,7 +128,15 @@ impl ButtonController {
                         }
                         self.last_led_state = None; // 强制刷新后续录制指示灯
 
-                        self.fsm_state = GestureState::LongPressLocked;
+                        info!("Factory reset complete. Rebooting device...");
+                        std::thread::sleep(Duration::from_millis(200));
+                        unsafe {
+                            esp_idf_svc::sys::esp_restart();
+                        }
+                        #[allow(unreachable_code)]
+                        {
+                            self.fsm_state = GestureState::LongPressLocked;
+                        }
                     } else {
                         self.fsm_state = GestureState::FirstPress(next_ticks);
                     }

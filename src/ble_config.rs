@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use esp_idf_svc::ble::gap::{BleAdvFields, BleAdvParams, GapEvent};
@@ -13,7 +14,7 @@ use log::{info, warn};
 
 use crate::web::AuthStore;
 
-pub const BLE_DEVICE_NAME: &str = "Monad-Ble";
+pub const BLE_DEVICE_NAME_BASE: &str = "Monad-Ble";
 
 // 自定义 16-bit BLE 基础服务 UUID
 pub const SERVICE_UUID: BleUuid = BleUuid::uuid16(0xFFF0);
@@ -53,16 +54,19 @@ pub struct BleConfigServer<'d> {
     driver: BleDriver<'d, &'static GattServices<2>>,
     shared_state: Arc<Mutex<BleSharedState>>,
     auth_store: Arc<Mutex<AuthStore>>,
+    device_name: String,
     driver_started: bool,
     is_running: bool,
+    last_adv_attempt: Instant,
 }
 
 impl<'d> BleConfigServer<'d> {
     pub fn new(
         bt_modem: BluetoothModem<'d>,
         auth_store: Arc<Mutex<AuthStore>>,
+        device_name: String,
     ) -> Result<Self> {
-        info!("Initializing NimBLE BLE GATT configuration server...");
+        info!("Initializing NimBLE BLE GATT configuration server (name='{}')...", device_name);
 
         let mut driver = BleDriver::new_with_services(bt_modem, &SERVICES)
             .context("Failed to create BleDriver")?;
@@ -196,8 +200,10 @@ impl<'d> BleConfigServer<'d> {
             driver,
             shared_state,
             auth_store,
+            device_name,
             driver_started: false,
             is_running: false,
+            last_adv_attempt: Instant::now(),
         })
     }
 
@@ -236,14 +242,20 @@ impl<'d> BleConfigServer<'d> {
     }
 
     /// 定期维护广播状态 (在监控循环中调用)
-    pub fn poll(&self) {
+    pub fn poll(&mut self) {
         if !self.is_running {
             return;
         }
 
-        if NEEDS_ADV.swap(false, Ordering::Relaxed) {
-            if let Err(e) = Self::start_advertising(&self.driver) {
+        if NEEDS_ADV.load(Ordering::Relaxed) {
+            if self.last_adv_attempt.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+            self.last_adv_attempt = Instant::now();
+            NEEDS_ADV.store(false, Ordering::Relaxed);
+            if let Err(e) = self.start_advertising() {
                 warn!("Failed to start BLE advertising: {:#}", e);
+                NEEDS_ADV.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -267,16 +279,16 @@ impl<'d> BleConfigServer<'d> {
     }
 
     /// 配置并启动 Legacy BLE 广播
-    fn start_advertising<S>(driver: &BleDriver<'_, S>) -> Result<(), BleError> {
+    fn start_advertising(&self) -> Result<(), BleError> {
         ensure_addr(false)?;
-        driver.set_device_name(BLE_DEVICE_NAME)?;
+        self.driver.set_device_name(&self.device_name)?;
 
         let fields = BleAdvFields {
             flags: 0x06, // LE General Discoverable, BR/EDR unsupported
-            name: Some(BLE_DEVICE_NAME),
+            name: Some(&self.device_name),
             ..Default::default()
         };
-        driver.adv_set_fields(&fields)?;
+        self.driver.adv_set_fields(&fields)?;
 
         let params = BleAdvParams {
             conn_mode: 2,   // Connectable
@@ -295,9 +307,12 @@ impl<'d> BleConfigServer<'d> {
             }
         }
 
-        driver.adv_start(own_addr_type, &params)?;
+        self.driver.adv_start(own_addr_type, &params)?;
         IS_ADVERTISING.store(true, Ordering::Relaxed);
-        info!("📡 [BLE] Advertising active as '{}' (AddrType: {}, Service: 0xFFF0)", BLE_DEVICE_NAME, own_addr_type);
+        info!(
+            "📡 [BLE] Advertising active as '{}' (AddrType: {}, Service: 0xFFF0)",
+            self.device_name, own_addr_type
+        );
         Ok(())
     }
 }

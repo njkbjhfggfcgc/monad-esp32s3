@@ -18,7 +18,7 @@ use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use log::{info, warn};
 
-use crate::mdns::{MdnsManager, MDNS_DOMAIN};
+use crate::mdns::MdnsManager;
 
 pub const DEFAULT_USERNAME: &str = "user";
 
@@ -28,6 +28,10 @@ pub const DEFAULT_STA_PASS: &str = "12345678";
 
 /// 户外移动采集低功耗配置 (无操作超时)
 pub const WIFI_TIMEOUT_SECS: u64 = 60;
+
+/// HTTP 心跳检测配置
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+pub const HEARTBEAT_MAX_MISSES: u32 = 15;
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
@@ -71,8 +75,20 @@ pub struct AuthStore {
     cached_dev_id: String,
 }
 
+fn is_valid_device_id(id: &str) -> bool {
+    id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn generate_device_id() -> String {
+    let mut buf = [0u8; 2];
+    unsafe {
+        esp_idf_svc::sys::esp_fill_random(buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len());
+    }
+    format!("{:02x}{:02x}", buf[0], buf[1])
+}
+
 impl AuthStore {
-    pub fn new(partition: EspDefaultNvsPartition) -> Result<Self> {
+    pub fn new(partition: EspDefaultNvsPartition) -> Result<(Self, bool)> {
         let nvs = EspDefaultNvs::new(partition, "auth", true)
             .context("Failed to open NVS 'auth' namespace")?;
 
@@ -119,12 +135,29 @@ impl AuthStore {
             }
         };
 
-        Ok(Self {
-            nvs,
-            cached_password,
-            cached_sta_ssid,
-            cached_sta_pass,
-        })
+        // 读取或生成设备唯一标识 (4 位小写十六进制)
+        let mut dev_id_buf = [0u8; 16];
+        let (cached_dev_id, dev_id_generated) = match nvs.get_str("dev_id", &mut dev_id_buf) {
+            Ok(Some(s)) if is_valid_device_id(s.trim()) => (s.trim().to_string(), false),
+            _ => {
+                let dev_id = generate_device_id();
+                nvs.set_str("dev_id", &dev_id)
+                    .context("Failed to persist dev_id into NVS")?;
+                info!("Generated and persisted device ID: '{}'", dev_id);
+                (dev_id, true)
+            }
+        };
+
+        Ok((
+            Self {
+                nvs,
+                cached_password,
+                cached_sta_ssid,
+                cached_sta_pass,
+                cached_dev_id,
+            },
+            dev_id_generated,
+        ))
     }
 
     /// 获取 STA 模式的 SSID 与密码
@@ -180,6 +213,42 @@ impl AuthStore {
         let _ = self.nvs.remove("password");
         self.cached_password = None;
         info!("User password cleared from NVS. System reset to open mode.");
+        Ok(())
+    }
+
+    /// 获取设备唯一标识 (4 位小写十六进制)
+    pub fn device_id(&self) -> &str {
+        &self.cached_dev_id
+    }
+
+    /// 恢复出厂设置：清除应用配置键，保留 NVS 分区中的其他系统数据
+    pub fn factory_reset_app_config(&mut self) -> Result<()> {
+        for key in ["password", "sta_ssid", "sta_pass", "dev_id"] {
+            let _ = self.nvs.remove(key);
+        }
+
+        let new_dev_id = generate_device_id();
+
+        self.cached_password = None;
+        self.cached_sta_ssid = DEFAULT_STA_SSID.to_string();
+        self.cached_sta_pass = DEFAULT_STA_PASS.to_string();
+        self.cached_dev_id = new_dev_id.clone();
+
+        // Persist default STA credentials and a fresh device ID for next boot.
+        self.nvs
+            .set_str("sta_ssid", DEFAULT_STA_SSID)
+            .context("Failed to persist default STA SSID during factory reset")?;
+        self.nvs
+            .set_str("sta_pass", DEFAULT_STA_PASS)
+            .context("Failed to persist default STA password during factory reset")?;
+        self.nvs
+            .set_str("dev_id", &new_dev_id)
+            .context("Failed to persist new dev_id during factory reset")?;
+
+        info!(
+            "Factory reset completed: app NVS keys cleared, defaults restored, new device ID '{}'.",
+            new_dev_id
+        );
         Ok(())
     }
 
@@ -386,7 +455,7 @@ pub struct WifiStatusInfo {
     pub sta_ssid: String,
     pub sta_ip: Option<String>,
     pub sta_connected: bool,
-    pub mdns_domain: &'static str,
+    pub mdns_domain: String,
 }
 
 /// STA 模式 WiFi 与 HTTP 服务器生命周期管理器
@@ -401,6 +470,11 @@ pub struct WifiManager {
     status_info: Arc<Mutex<WifiStatusInfo>>,
     last_sta_connect_attempt: Instant,
     mdns: MdnsManager,
+    mdns_hostname: String,
+    mdns_domain: String,
+    heartbeat_seen: Arc<AtomicBool>,
+    heartbeat_misses: u32,
+    last_heartbeat_check: Instant,
 }
 
 impl WifiManager {
@@ -410,6 +484,8 @@ impl WifiManager {
         record_ctrl: Arc<Mutex<RecordControl>>,
         tracker: ActivityTracker,
         timeout_secs: u64,
+        mdns_hostname: String,
+        mdns_domain: String,
     ) -> (Self, Arc<Mutex<WifiStatusInfo>>) {
         let (initial_ssid, _) = auth_store.lock().unwrap().get_sta_credentials();
         let status_info = Arc::new(Mutex::new(WifiStatusInfo {
@@ -417,7 +493,7 @@ impl WifiManager {
             sta_ssid: initial_ssid,
             sta_ip: None,
             sta_connected: false,
-            mdns_domain: MDNS_DOMAIN,
+            mdns_domain: mdns_domain.clone(),
         }));
 
         let mgr = Self {
@@ -431,6 +507,11 @@ impl WifiManager {
             status_info: status_info.clone(),
             last_sta_connect_attempt: Instant::now(),
             mdns: MdnsManager::new(),
+            mdns_hostname,
+            mdns_domain,
+            heartbeat_seen: Arc::new(AtomicBool::new(false)),
+            heartbeat_misses: 0,
+            last_heartbeat_check: Instant::now(),
         };
 
         (mgr, status_info)
@@ -464,11 +545,16 @@ impl WifiManager {
         let _ = self.wifi.connect();
         self.last_sta_connect_attempt = Instant::now();
 
+        self.heartbeat_seen.store(false, Ordering::Relaxed);
+        self.heartbeat_misses = 0;
+        self.last_heartbeat_check = Instant::now();
+
         let server = start_web_server(
             self.auth_store.clone(),
             self.record_ctrl.clone(),
             self.tracker.clone(),
             self.status_info.clone(),
+            self.heartbeat_seen.clone(),
         )
         .context("Failed to start HTTP server")?;
 
@@ -476,8 +562,11 @@ impl WifiManager {
         self.is_active = true;
         self.tracker.touch();
 
-        // 启动 mDNS 局域网服务广播 (http://monad.local)
-        if let Err(e) = self.mdns.start(80) {
+        // 启动 mDNS 局域网服务广播
+        if let Err(e) = self
+            .mdns
+            .start(&self.mdns_hostname, "Monad ESP32-S3 Telemetry", 80)
+        {
             warn!("Could not start mDNS responder: {:#}", e);
         }
 
@@ -497,6 +586,7 @@ impl WifiManager {
             s.sta_ssid = ssid.clone();
             s.sta_ip = sta_ip.clone();
             s.sta_connected = sta_connected;
+            s.mdns_domain = self.mdns_domain.clone();
         }
 
         info!("==================================================");
@@ -507,7 +597,7 @@ impl WifiManager {
         } else {
             info!("IP Address : pending (will be updated after DHCP lease acquisition)");
         }
-        info!("mDNS Host  : http://{}", MDNS_DOMAIN);
+        info!("mDNS Host  : http://{}", self.mdns_domain);
         info!("==================================================");
 
         Ok(())
@@ -548,19 +638,16 @@ impl WifiManager {
         }
     }
 
-    /// 重置密码并恢复为免密开放模式 (供长按按键调用)
-    pub fn reset_password_and_open(&mut self) -> Result<()> {
-        info!("Resetting password to Open Mode (button long press)...");
-        if let Ok(mut auth) = self.auth_store.lock() {
-            let _ = auth.clear_password();
-        }
-        if !self.is_active {
-            self.start()?;
-        }
-        self.tracker.touch();
-        info!("==================================================");
-        info!("🔑 Password reset complete. Web API is now in OPEN mode without password.");
-        info!("==================================================");
+    /// 恢复出厂设置：清除应用配置键 (不重启，调用方决定后续动作)
+    pub fn factory_reset_app_config(&self) -> Result<()> {
+        info!("Factory reset requested: clearing app NVS config keys...");
+        let mut auth = self
+            .auth_store
+            .lock()
+            .map_err(|_| anyhow!("Failed to lock AuthStore for factory reset"))?;
+        auth.factory_reset_app_config()
+            .context("Failed to clear app NVS config keys during factory reset")?;
+        info!("Factory reset: app NVS config keys cleared.");
         Ok(())
     }
 
@@ -587,9 +674,30 @@ impl WifiManager {
             return Ok(());
         }
 
-        // 3. STA 模式保活与自动重连逻辑
+        // 3. HTTP 心跳检测：1s 检查一次，连续 15 次未收到则关闭 WiFi 并交由 BLE 恢复上线
         if !self.is_active {
             return Ok(());
+        }
+
+        if self.last_heartbeat_check.elapsed() >= HEARTBEAT_INTERVAL {
+            self.last_heartbeat_check = Instant::now();
+            if self.heartbeat_seen.swap(false, Ordering::Relaxed) {
+                self.heartbeat_misses = 0;
+            } else {
+                self.heartbeat_misses = self.heartbeat_misses.saturating_add(1);
+                warn!(
+                    "Heartbeat missed ({}/{})",
+                    self.heartbeat_misses, HEARTBEAT_MAX_MISSES
+                );
+                if self.heartbeat_misses >= HEARTBEAT_MAX_MISSES {
+                    warn!(
+                        "Heartbeat timeout: {} consecutive misses. Stopping WiFi/HTTP server and restoring BLE standby.",
+                        self.heartbeat_misses
+                    );
+                    self.stop()?;
+                    return Ok(());
+                }
+            }
         }
 
         let is_connected = self.wifi.is_connected().unwrap_or(false);
@@ -628,6 +736,7 @@ pub fn start_web_server(
     record_ctrl: Arc<Mutex<RecordControl>>,
     tracker: ActivityTracker,
     wifi_status: Arc<Mutex<WifiStatusInfo>>,
+    heartbeat_seen: Arc<AtomicBool>,
 ) -> Result<EspHttpServer<'static>> {
     let server_config = HttpServerConfig {
         stack_size: 10240,
@@ -1013,6 +1122,22 @@ pub fn start_web_server(
         info!("Web command: Manual WiFi shutdown requested");
         tracker_for_wifi_off.request_shutdown();
         send_json_response(req, 200, r#"{"status":"ok","message":"wifi shutting down"}"#)
+    })?;
+
+    // ==========================================
+    // 路由 11: POST /api/heartbeat (客户端心跳保活)
+    // ==========================================
+    let auth_for_heartbeat = auth_store.clone();
+    let heartbeat_seen_for_handler = heartbeat_seen.clone();
+    server.fn_handler::<anyhow::Error, _>("/api/heartbeat", Method::Post, move |req| {
+        let auth = auth_for_heartbeat.lock().unwrap();
+        if !auth.is_authorized(req.header("Authorization")) {
+            return send_unauthorized_response(req);
+        }
+        drop(auth);
+
+        heartbeat_seen_for_handler.store(true, Ordering::Relaxed);
+        send_json_response(req, 200, r#"{"status":"ok","message":"heartbeat received"}"#)
     })?;
 
     info!("HTTP API server listening on port 80");
